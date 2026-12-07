@@ -188,6 +188,7 @@ class DownloadOrchestrator(
     suspend fun inspectLink(
         url: String,
         password: String? = null,
+        customHeaders: Map<String, String> = emptyMap(),
         includePlaylist: Boolean = false,
         proxyMode: TaskProxyMode = TaskProxyMode.USE_GLOBAL,
         customProxy: ProxyConfig? = null
@@ -201,6 +202,7 @@ class DownloadOrchestrator(
             linkResolver.resolve(
                 url = url,
                 password = password,
+                customHeaders = customHeaders,
                 userAgent = settings.userAgent,
                 includePlaylist = includePlaylist,
                 httpClientOverride = clientOverride,
@@ -841,12 +843,19 @@ class DownloadOrchestrator(
 
             if (currentTask.sourceType != SourceType.YTDLP && currentTask.resolvedUrl.isNullOrBlank()) {
                 dao.update(currentTask.copy(status = DownloadStatus.RESOLVING))
-                val resolved = linkResolver.resolve(
+                val savedHeaders = runCatching {
+                    json.decodeFromString<Map<String, String>>(currentTask.headersJson)
+                }.getOrDefault(emptyMap())
+                val resolvedList = linkResolver.resolve(
                     url = currentTask.originalUrl,
+                    customHeaders = savedHeaders,
                     userAgent = settings.userAgent,
                     httpClientOverride = clientOverride,
                     proxyConfig = effectiveProxy
-                ).first()
+                )
+                val resolved = resolvedList.firstOrNull {
+                    currentTask.fileName.isNotBlank() && it.fileName.equals(currentTask.fileName, ignoreCase = true)
+                } ?: resolvedList.first()
                 val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
                 // Preserve existing partial file path if resuming from saved chunks
                 val outFile = if (currentTask.outputFilePath.isNotBlank()) {

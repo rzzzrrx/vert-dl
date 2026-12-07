@@ -13,3 +13,7 @@
 -dontwarn org.apache.commons.io.**
 
 -keep class kotlinx.serialization.** { *; }
+
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -19,6 +19,7 @@ import com.vertdl.downloader.data.model.TaskProxyMode
 import com.vertdl.downloader.data.settings.AppSettings
 import com.vertdl.downloader.data.settings.SettingsRepository
 import com.vertdl.downloader.engine.browser.AdBlocker
+import com.vertdl.downloader.engine.browser.BrowserSnifferHelper
 import com.vertdl.downloader.engine.download.BandwidthEstimator
 import com.vertdl.downloader.engine.download.ChunkHttpException
 import com.vertdl.downloader.engine.download.DownloadProgressSnapshot
@@ -42,6 +43,9 @@ import com.vertdl.downloader.engine.protocol.YtDlpExecResult
 import com.vertdl.downloader.engine.protocol.YtDlpJsonParseResult
 import com.vertdl.downloader.engine.protocol.YtDlpRemuxResult
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.vertdl.downloader.engine.resolver.FallbackGoFileWebsiteTokenProvider
+import com.vertdl.downloader.engine.resolver.GoFileWebsiteTokenProvider
+import com.vertdl.downloader.engine.resolver.GoFileWtSignature
 import com.vertdl.downloader.engine.resolver.LinkResolver
 import com.vertdl.downloader.engine.resolver.MegaCrypto
 import com.vertdl.downloader.engine.resolver.toHex
@@ -3562,5 +3566,291 @@ class EngineUnitTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `gofile website token formula, 401 refresh retry, and direct download classification work`() = runTest {
+        // Matches live GoFile wt.obf.js test vector
+        val computedWt = FallbackGoFileWebsiteTokenProvider.computeWebsiteToken(
+            userAgent = "UA_TEST",
+            language = "en-US",
+            accountToken = "TOKEN_TEST",
+            epochSeconds = 1_700_000_000L,
+            salt = FallbackGoFileWebsiteTokenProvider.DEFAULT_WT_SALT
+        )
+        assertEquals(
+            "8dd5dd60d44412900acb7c406df844ad28f883b445ca24fc70fff73b47856609",
+            computedWt
+        )
+
+        // GoFile direct CDN download URLs must route to DIRECT (not GOFILE folder resolver)
+        val probeResolver = LinkResolver(OkHttpClient())
+        assertEquals(SourceType.GOFILE, probeResolver.detectSourceType("https://gofile.io/d/K8mN2p"))
+        assertEquals(
+            SourceType.DIRECT,
+            probeResolver.detectSourceType("https://store1.gofile.io/download/web/abc123/movie.mp4")
+        )
+        assertEquals(
+            SourceType.DIRECT,
+            BatchUrlParser.detectSourceType("https://store1.gofile.io/download/web/abc123/movie.mp4")
+        )
+        assertEquals(
+            SourceType.DIRECT,
+            probeResolver.detectSourceType("https://gofile.io/")
+        )
+
+        // End-to-end GoFile resolve with stale-token 401 -> cache invalidation + fresh guest retry
+        val server = MockWebServer()
+        var contentsAttempts = 0
+        var lastWtHeader: String? = null
+        var lastBlHeader: String? = null
+        var lastAuthHeader: String? = null
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/accounts" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"status":"ok","data":{"token":"fresh_guest_tok"}}""")
+                    path.startsWith("/contents/K8mN2p") -> {
+                        contentsAttempts++
+                        lastWtHeader = request.getHeader("X-Website-Token")
+                        lastBlHeader = request.getHeader("X-BL")
+                        lastAuthHeader = request.getHeader("Authorization")
+                        if (contentsAttempts == 1) {
+                            MockResponse()
+                                .setResponseCode(401)
+                                .setBody("""{"status":"error-notPremium","data":{}}""")
+                        } else {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(
+                                    """
+                                    {
+                                      "status": "ok",
+                                      "data": {
+                                        "type": "folder",
+                                        "canAccess": true,
+                                        "children": {
+                                          "f1": {
+                                            "type": "file",
+                                            "name": "demo.mkv",
+                                            "size": 2048,
+                                            "mimetype": "video/x-matroska",
+                                            "link": "https://store9.gofile.io/download/web/id1/demo.mkv"
+                                          }
+                                        }
+                                      },
+                                      "metadata": { "hasNextPage": false }
+                                    }
+                                    """.trimIndent()
+                                )
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            var invalidations = 0
+            val fakeProvider = object : GoFileWebsiteTokenProvider {
+                override suspend fun generateWebsiteToken(
+                    accountToken: String,
+                    userAgent: String,
+                    httpClient: OkHttpClient
+                ): GoFileWtSignature = GoFileWtSignature(
+                    websiteToken = "wt_v${invalidations}_$accountToken",
+                    userAgent = userAgent,
+                    browserLanguage = "en-US"
+                )
+
+                override fun invalidateCache() {
+                    invalidations++
+                }
+            }
+
+            val resolver = LinkResolver(
+                httpClient = OkHttpClient(),
+                goFileTokenProvider = fakeProvider,
+                goFileApiBaseUrl = server.url("").toString().trimEnd('/')
+            )
+
+            val items = resolver.resolve(
+                url = "https://gofile.io/d/K8mN2p",
+                customHeaders = mapOf("Cookie" to "accountToken=stale_browser_tok"),
+                userAgent = "TestUA/1.0"
+            )
+            assertEquals(2, contentsAttempts)
+            assertEquals(1, invalidations)
+            assertEquals("Bearer fresh_guest_tok", lastAuthHeader)
+            assertEquals("wt_v1_fresh_guest_tok", lastWtHeader)
+            assertEquals("en-US", lastBlHeader)
+            assertEquals(1, items.size)
+            assertEquals("demo.mkv", items[0].fileName)
+            assertEquals("accountToken=fresh_guest_tok", items[0].headers["Cookie"])
+
+            // Password-gated canAccess=false yields descriptive RESOLVER_FAILED error
+            val gatedJson = """
+                {
+                  "status": "ok",
+                  "data": {
+                    "type": "folder",
+                    "canAccess": false,
+                    "password": true,
+                    "passwordStatus": "passwordWrong"
+                  }
+                }
+            """.trimIndent()
+            val err = runCatching {
+                resolver.parseGoFileContentResponse("https://gofile.io/d/K8mN2p", gatedJson, "tok", "UA")
+            }.exceptionOrNull()
+            assertTrue(err is LinkResolutionException)
+            assertTrue(err?.message?.contains("Wrong GoFile password", ignoreCase = true) == true)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `mega folder and embed URLs parse and resolve with AES-ECB node key decryption`() = runTest {
+        assertTrue(LinkResolver.isMegaUrl("https://mega.nz/file/AbCd1234#XyZ98765"))
+        assertTrue(LinkResolver.isMegaUrl("https://mega.nz/embed/AbCd1234#XyZ98765"))
+        assertTrue(LinkResolver.isMegaUrl("https://mega.nz/folder/Fold1234#Key12345"))
+        assertTrue(LinkResolver.isMegaUrl("https://mega.nz/folder/Fold1234#Key12345/file/Node9999"))
+        assertTrue(LinkResolver.isMegaUrl("https://mega.nz/#F!Fold1234!Key12345"))
+        assertFalse(LinkResolver.isMegaUrl("https://mega.nz/"))
+        assertFalse(LinkResolver.isMegaUrl("https://gfs1.userstorage.mega.co.nz/dl/opaque"))
+
+        val folderTarget = LinkResolver.parseMegaLink("https://mega.nz/folder/Fold1234#Key12345/file/Node9999")
+            as LinkResolver.Companion.ParsedMegaTarget.Folder
+        assertEquals("Fold1234", folderTarget.folderId)
+        assertEquals("Key12345", folderTarget.key)
+        assertEquals("Node9999", folderTarget.targetFileId)
+
+        // Build valid AES-128-ECB encrypted 32-byte file node key and AES-128-CBC encrypted attributes
+        val folderKeyBytes = ByteArray(16) { (it + 1).toByte() }
+        val rawFileKeyBytes = ByteArray(32) { (it * 5 + 3).toByte() }
+        val expectedFileKey = MegaCrypto.parseFileKeyFromBytes(rawFileKeyBytes)
+
+        val ecb = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding")
+        ecb.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(folderKeyBytes, "AES"))
+        val encryptedNodeKey = ecb.doFinal(rawFileKeyBytes)
+
+        val attrPlain = "MEGA{\"n\":\"episode01.mp4\"}".toByteArray(Charsets.UTF_8)
+        val paddedLen = ((attrPlain.size + 15) / 16) * 16
+        val attrPadded = attrPlain.copyOf(paddedLen)
+        val cbc = javax.crypto.Cipher.getInstance("AES/CBC/NoPadding")
+        cbc.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(expectedFileKey.aesKey, "AES"),
+            javax.crypto.spec.IvParameterSpec(ByteArray(16))
+        )
+        val encryptedAttr = cbc.doFinal(attrPadded)
+
+        val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
+        val folderKeyB64 = encoder.encodeToString(folderKeyBytes)
+        val encNodeKeyB64 = encoder.encodeToString(encryptedNodeKey)
+        val encAttrB64 = encoder.encodeToString(encryptedAttr)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when {
+                    body.contains("\"a\":\"f\"") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                            """[{"f":[{"h":"Fold1234","p":"","t":1,"a":"","k":""},{"h":"Node9999","p":"Fold1234","t":0,"s":4096,"a":"$encAttrB64","k":"Fold1234:$encNodeKeyB64"}]}]"""
+                        )
+                    body.contains("\"a\":\"g\"") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""[{"g":"https://gfs.userstorage.mega.co.nz/dl/decrypted_stream","s":4096}]""")
+                    else -> MockResponse().setResponseCode(400)
+                }
+            }
+        }
+        server.start()
+        try {
+            val resolver = LinkResolver(
+                httpClient = OkHttpClient(),
+                megaApiUrl = server.url("/cs").toString()
+            )
+            val resolved = resolver.resolve("https://mega.nz/folder/Fold1234#$folderKeyB64")
+            assertEquals(1, resolved.size)
+            assertEquals("episode01.mp4", resolved[0].fileName)
+            assertEquals(4096L, resolved[0].totalBytes)
+            assertEquals("https://gfs.userstorage.mega.co.nz/dl/decrypted_stream", resolved[0].directUrl)
+            assertEquals(expectedFileKey.aesKeyHex(), resolved[0].megaKeyHex)
+            assertEquals(expectedFileKey.nonceHex(), resolved[0].megaNonceHex)
+            assertEquals("https://mega.nz/folder/Fold1234#$folderKeyB64/file/Node9999", resolved[0].originalUrl)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `browser sniffer helper handles gofile and mega pages, API calls, and blob downloads`() {
+        // GoFile API interception & direct downloads
+        assertEquals(
+            "https://gofile.io/d/K8mN2p",
+            BrowserSnifferHelper.extractGoFilePageUrlFromApiRequest(
+                "https://api.gofile.io/contents/K8mN2p?page=1&pageSize=100"
+            )
+        )
+        assertNull(
+            BrowserSnifferHelper.extractGoFilePageUrlFromApiRequest(
+                "https://api.gofile.io/contents/search?searchedString=test"
+            )
+        )
+        assertTrue(
+            BrowserSnifferHelper.isSniffableMediaUrl("https://store2.gofile.io/download/web/abc/clip.mp4")
+        )
+        assertFalse(BrowserSnifferHelper.isSniffableMediaUrl("blob:https://mega.nz/1234-5678"))
+
+        // Mega background traffic & blob download rewriting
+        assertTrue(BrowserSnifferHelper.isMegaBackgroundRequest("https://g.api.mega.nz/cs?id=1"))
+        assertTrue(BrowserSnifferHelper.isMegaBackgroundRequest("https://gfs208.userstorage.mega.co.nz/dl/abc"))
+        assertEquals(
+            "https://mega.nz/file/AbCd1234#Key98765",
+            BrowserSnifferHelper.resolveDownloadListenerTarget(
+                downloadUrl = "blob:https://mega.nz/a1b2c3d4",
+                currentPageUrl = "https://mega.nz/file/AbCd1234#Key98765"
+            )
+        )
+        assertNull(
+            BrowserSnifferHelper.resolveDownloadListenerTarget(
+                downloadUrl = "blob:https://example.com/a1b2c3d4",
+                currentPageUrl = "https://example.com/page"
+            )
+        )
+
+        // Page sniffing title normalization and Grab button labels
+        val megaSniffed = BrowserSnifferHelper.buildSniffedLinkForPage(
+            url = "https://mega.nz/file/AbCd1234#Key98765",
+            pageTitle = "holiday_clip.mp4 - MEGA",
+            headers = mapOf("User-Agent" to "UA")
+        )
+        assertNotNull(megaSniffed)
+        assertEquals("holiday_clip.mp4", megaSniffed?.fileName)
+        assertEquals("video/mp4", megaSniffed?.mimeType)
+
+        val goFileSniffed = BrowserSnifferHelper.buildSniffedLinkForPage(
+            url = "https://gofile.io/d/K8mN2p",
+            pageTitle = "Gofile — Cloud Storage Made Simple",
+            headers = mapOf("Cookie" to "accountToken=tok123")
+        )
+        assertNotNull(goFileSniffed)
+        assertEquals("GoFile (K8mN2p)", goFileSniffed?.fileName)
+
+        assertTrue(BrowserSnifferHelper.isGrabbablePageUrl("https://mega.nz/folder/Fold123#Key987"))
+        assertEquals("Grab Mega", BrowserSnifferHelper.grabButtonLabel("https://mega.nz/folder/Fold123#Key987"))
+        assertEquals("Grab GoFile", BrowserSnifferHelper.grabButtonLabel("https://gofile.io/d/K8mN2p"))
+
+        // Cookie merging deduplicates keys while preserving accountToken
+        assertEquals(
+            "foo=1; accountToken=abc123",
+            BrowserSnifferHelper.mergeCookieStrings("foo=1", "accountToken=abc123; foo=ignored")
+        )
     }
 }

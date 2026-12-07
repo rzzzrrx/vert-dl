@@ -44,6 +44,13 @@ object MegaCrypto {
      */
     fun parseFileKey(keyBase64Url: String): MegaFileKey {
         val raw = decodeBase64Url(keyBase64Url)
+        return parseFileKeyFromBytes(raw)
+    }
+
+    /**
+     * Parses a raw 32-byte Mega file key into a 16-byte AES key and 8-byte CTR nonce.
+     */
+    fun parseFileKeyFromBytes(raw: ByteArray): MegaFileKey {
         require(raw.size >= 32) { "Invalid Mega key length: ${raw.size} bytes (expected 32)" }
 
         val aesKey = ByteArray(16)
@@ -52,6 +59,58 @@ object MegaCrypto {
         }
         val nonce = raw.copyOfRange(16, 24)
         return MegaFileKey(aesKey = aesKey, nonce = nonce)
+    }
+
+    /**
+     * Parses a 16-byte Mega public folder key (base64url).
+     */
+    fun parseFolderKey(keyBase64Url: String): ByteArray {
+        val raw = decodeBase64Url(keyBase64Url)
+        require(raw.size == 16) { "Invalid Mega folder key length: ${raw.size} bytes (expected 16)" }
+        return raw
+    }
+
+    /**
+     * Decrypts a Mega node key (AES-128-ECB NoPadding) using the 16-byte folder share key.
+     */
+    fun decryptNodeKeyBytes(encryptedKeyBase64Url: String, folderAesKey: ByteArray): ByteArray {
+        require(folderAesKey.size == 16) { "Mega folder key must be 16 bytes" }
+        val encrypted = decodeBase64Url(encryptedKeyBase64Url)
+        require(encrypted.isNotEmpty() && encrypted.size % 16 == 0) {
+            "Invalid encrypted Mega node key length: ${encrypted.size}"
+        }
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(folderAesKey, "AES"))
+        return cipher.doFinal(encrypted)
+    }
+
+    /**
+     * Extracts and decrypts a file node's 32-byte key from Mega's `k` field (`owner:keyB64/...`).
+     */
+    fun decryptFileNodeKey(
+        nodeKeyField: String,
+        folderAesKey: ByteArray,
+        preferredPrefix: String? = null
+    ): MegaFileKey? {
+        val entries = nodeKeyField.split('/')
+            .mapNotNull { entry ->
+                val idx = entry.indexOf(':')
+                if (idx <= 0 || idx >= entry.lastIndex) null
+                else entry.substring(0, idx) to entry.substring(idx + 1)
+            }
+        val ordered = if (!preferredPrefix.isNullOrBlank()) {
+            entries.sortedByDescending { it.first == preferredPrefix }
+        } else {
+            entries
+        }
+        for ((_, encB64) in ordered) {
+            val decrypted = runCatching { decryptNodeKeyBytes(encB64, folderAesKey) }.getOrNull()
+                ?: continue
+            if (decrypted.size >= 32) {
+                return parseFileKeyFromBytes(decrypted)
+            }
+        }
+        return null
     }
 
     /**

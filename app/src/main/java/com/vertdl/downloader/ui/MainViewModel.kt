@@ -486,6 +486,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = orchestrator.inspectLink(
                 url = state.url.trim(),
                 password = state.password.takeIf { it.isNotBlank() },
+                customHeaders = state.customHeaders,
                 includePlaylist = state.downloadPlaylist,
                 proxyMode = state.proxyMode,
                 customProxy = state.toCustomProxyConfigOrNull()
@@ -602,7 +603,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun recordSniffedLink(link: SniffedLink) {
         _sniffedLinks.update { current ->
-            if (current.any { it.url == link.url }) current else listOf(link) + current.take(49)
+            val existingIdx = current.indexOfFirst { it.url == link.url }
+            if (existingIdx < 0) {
+                listOf(link) + current.take(49)
+            } else {
+                val existing = current[existingIdx]
+                val mergedHeaders = existing.headers + link.headers
+                val betterName = if (
+                    link.fileName.isNotBlank() &&
+                    (existing.fileName.isBlank() ||
+                        existing.fileName.startsWith("GoFile ", ignoreCase = true) ||
+                        existing.fileName.startsWith("Mega ", ignoreCase = true)) &&
+                    !link.fileName.startsWith("GoFile ", ignoreCase = true) &&
+                    !link.fileName.startsWith("Mega ", ignoreCase = true)
+                ) {
+                    link.fileName
+                } else {
+                    existing.fileName
+                }
+                val updated = existing.copy(
+                    fileName = betterName,
+                    mimeType = link.mimeType ?: existing.mimeType,
+                    headers = mergedHeaders
+                )
+                if (updated == existing) {
+                    current
+                } else {
+                    current.toMutableList().apply { set(existingIdx, updated) }
+                }
+            }
         }
     }
 

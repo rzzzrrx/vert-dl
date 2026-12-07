@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -65,16 +66,33 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.vertdl.downloader.engine.browser.AdBlocker
+import com.vertdl.downloader.engine.browser.BrowserSnifferHelper
 import com.vertdl.downloader.engine.protocol.YtDlpEngine
 import com.vertdl.downloader.engine.resolver.LinkResolver
 import com.vertdl.downloader.ui.SniffedLink
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicReference
 
-private val SNIFF_EXTENSIONS = setOf(
-    "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v",
-    "m3u8", "mpd",
-    "mp3", "m4a", "opus", "flac", "wav", "zip", "rar", "7z"
-)
+private class VertDlSnifferBridge(
+    private val onPageUrlChangedCallback: (url: String, title: String) -> Unit,
+    private val onDiscoveredUrlCallback: (url: String, label: String) -> Unit
+) {
+    @JavascriptInterface
+    fun onPageUrlChanged(url: String?, title: String?) {
+        val safeUrl = url?.trim().orEmpty()
+        if (safeUrl.isNotEmpty()) {
+            onPageUrlChangedCallback(safeUrl, title?.trim().orEmpty())
+        }
+    }
+
+    @JavascriptInterface
+    fun onDiscoveredUrl(url: String?, label: String?) {
+        val safeUrl = url?.trim().orEmpty()
+        if (safeUrl.isNotEmpty()) {
+            onDiscoveredUrlCallback(safeUrl, label?.trim().orEmpty())
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -91,6 +109,47 @@ fun BrowserSnifferScreen(
     var showSniffSheet by remember { mutableStateOf(false) }
     var adBlockEnabled by remember { mutableStateOf(true) }
     var blockedCount by remember { mutableIntStateOf(0) }
+    val currentPageUrlRef = remember { AtomicReference("https://gofile.io/") }
+    val cachedUserAgentRef = remember { AtomicReference<String?>(null) }
+
+    fun collectCookiesForUrl(url: String): String? {
+        val primary = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        val secondary = if (LinkResolver.isGoFileUrl(url) || LinkResolver.isGoFileDirectDownloadUrl(url)) {
+            runCatching { CookieManager.getInstance().getCookie("https://gofile.io/") }.getOrNull()
+        } else {
+            null
+        }
+        return BrowserSnifferHelper.mergeCookieStrings(primary, secondary)
+    }
+
+    fun buildHeadersForUrl(
+        url: String,
+        explicitReferer: String? = null,
+        explicitUa: String? = null
+    ): Map<String, String> {
+        val cookie = collectCookiesForUrl(url)
+        val ua = explicitUa?.takeIf { it.isNotBlank() } ?: cachedUserAgentRef.get()
+        val referer = explicitReferer?.takeIf { it.isNotBlank() }
+            ?: when {
+                LinkResolver.isGoFileUrl(url) || LinkResolver.isGoFileDirectDownloadUrl(url) -> "https://gofile.io/"
+                LinkResolver.isMegaUrl(url) -> "https://mega.nz/"
+                else -> currentPageUrlRef.get()?.takeIf { it.startsWith("http", ignoreCase = true) }
+            }
+        return buildMap {
+            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+            if (!referer.isNullOrBlank()) put("Referer", referer)
+            if (!ua.isNullOrBlank()) put("User-Agent", ua)
+        }
+    }
+
+    fun sniffPageIfSupported(url: String?, title: String?) {
+        val safeUrl = url?.trim().orEmpty()
+        if (safeUrl.isEmpty()) return
+        val headers = buildHeadersForUrl(safeUrl, explicitReferer = safeUrl)
+        BrowserSnifferHelper.buildSniffedLinkForPage(safeUrl, title, headers)?.let { link ->
+            onSniffedLink(link)
+        }
+    }
 
     fun navigateTo(raw: String) {
         val trimmed = raw.trim()
@@ -100,6 +159,7 @@ fun BrowserSnifferScreen(
             else -> "https://duckduckgo.com/?q=${trimmed.replace(" ", "+")}"
         }
         addressText = url
+        currentPageUrlRef.set(url)
         webViewRef?.loadUrl(url)
     }
 
@@ -167,6 +227,26 @@ fun BrowserSnifferScreen(
                                 Text(if (adBlockEnabled) "AdBlock ($blockedCount)" else "AdBlock OFF")
                             }
                         )
+                        if (BrowserSnifferHelper.isGrabbablePageUrl(addressText)) {
+                            AssistChip(
+                                onClick = {
+                                    val targetUrl = webViewRef?.url?.takeIf { it.isNotBlank() } ?: addressText
+                                    val cookie = BrowserSnifferHelper.mergeCookieStrings(
+                                        YtDlpEngine.collectWebViewCookiesForUrl(targetUrl),
+                                        collectCookiesForUrl(targetUrl)
+                                    )
+                                    val ua = webViewRef?.settings?.userAgentString ?: cachedUserAgentRef.get()
+                                    val pageHeaders = buildMap {
+                                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                                        if (!ua.isNullOrBlank()) put("User-Agent", ua)
+                                        if (targetUrl.startsWith("http", ignoreCase = true)) put("Referer", targetUrl)
+                                    }
+                                    onGrabUrl(targetUrl, pageHeaders)
+                                },
+                                leadingIcon = { Icon(Icons.Default.Download, null) },
+                                label = { Text(BrowserSnifferHelper.grabButtonLabel(addressText)) }
+                            )
+                        }
                         AssistChip(
                             onClick = { navigateTo("https://m.youtube.com/shorts") },
                             label = { Text("YT Shorts") }
@@ -191,27 +271,6 @@ fun BrowserSnifferScreen(
                             onClick = { navigateTo("https://mega.nz/") },
                             label = { Text("Mega.nz") }
                         )
-                        if (addressText.contains("mega.nz/file/", ignoreCase = true) ||
-                            addressText.contains("gofile.io/d/", ignoreCase = true) ||
-                            LinkResolver.isYtDlpUrl(addressText)
-                        ) {
-                            val platformLabel = LinkResolver.detectVideoPlatformLabel(addressText)
-                            AssistChip(
-                                onClick = {
-                                    val targetUrl = webViewRef?.url?.takeIf { it.isNotBlank() } ?: addressText
-                                    val cookie = YtDlpEngine.collectWebViewCookiesForUrl(targetUrl)
-                                    val ua = webViewRef?.settings?.userAgentString
-                                    val pageHeaders = buildMap {
-                                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                                        if (!ua.isNullOrBlank()) put("User-Agent", ua)
-                                        if (targetUrl.startsWith("http", ignoreCase = true)) put("Referer", targetUrl)
-                                    }
-                                    onGrabUrl(targetUrl, pageHeaders)
-                                },
-                                leadingIcon = { Icon(Icons.Default.Download, null) },
-                                label = { Text(platformLabel?.let { "Grab $it" } ?: "Grab Current Page") }
-                            )
-                        }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
                 }
@@ -232,8 +291,45 @@ fun BrowserSnifferScreen(
                         settings.mediaPlaybackRequiresUserGesture = true
                         settings.javaScriptCanOpenWindowsAutomatically = false
                         settings.setSupportMultipleWindows(false)
+                        cachedUserAgentRef.set(settings.userAgentString)
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+                        val webViewInstance = this
+                        addJavascriptInterface(
+                            VertDlSnifferBridge(
+                                onPageUrlChangedCallback = { pageUrl, pageTitle ->
+                                    if (pageUrl.startsWith("http://", ignoreCase = true) ||
+                                        pageUrl.startsWith("https://", ignoreCase = true)
+                                    ) {
+                                        currentPageUrlRef.set(pageUrl)
+                                        webViewInstance.post { addressText = pageUrl }
+                                        sniffPageIfSupported(pageUrl, pageTitle)
+                                    }
+                                },
+                                onDiscoveredUrlCallback = { discoveredUrl, label ->
+                                    if (LinkResolver.isGoFileUrl(discoveredUrl) || LinkResolver.isMegaUrl(discoveredUrl)) {
+                                        sniffPageIfSupported(discoveredUrl, label)
+                                    } else if (BrowserSnifferHelper.isSniffableMediaUrl(discoveredUrl)) {
+                                        val headers = buildHeadersForUrl(discoveredUrl)
+                                        val fallbackName = LinkResolver.extractFileName(null, discoveredUrl, null)
+                                        val displayName = label.takeIf {
+                                            it.isNotBlank() && it.length <= 140 && !it.contains('\n')
+                                        } ?: fallbackName
+                                        onSniffedLink(
+                                            SniffedLink(
+                                                url = discoveredUrl,
+                                                fileName = displayName,
+                                                mimeType = LinkResolver.guessMimeFromFileName(displayName)
+                                                    ?: LinkResolver.guessMimeFromFileName(fallbackName),
+                                                headers = headers
+                                            )
+                                        )
+                                    }
+                                }
+                            ),
+                            "VertDlSniffer"
+                        )
 
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -245,6 +341,8 @@ fun BrowserSnifferScreen(
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 if (!url.isNullOrBlank()) {
                                     addressText = url
+                                    currentPageUrlRef.set(url)
+                                    sniffPageIfSupported(url, view?.title)
                                 }
                             }
 
@@ -252,10 +350,17 @@ fun BrowserSnifferScreen(
                                 super.doUpdateVisitedHistory(view, url, isReload)
                                 if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
                                     addressText = url
+                                    currentPageUrlRef.set(url)
+                                    sniffPageIfSupported(url, view?.title)
                                 }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
+                                if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
+                                    currentPageUrlRef.set(url)
+                                    sniffPageIfSupported(url, view?.title)
+                                }
+                                view?.evaluateJavascript(BrowserSnifferHelper.SNIFFER_BRIDGE_JS, null)
                                 if (adBlockEnabled) {
                                     view?.evaluateJavascript(AdBlocker.COSMETIC_ADBLOCK_JS, null)
                                 }
@@ -266,15 +371,15 @@ fun BrowserSnifferScreen(
                                 request: WebResourceRequest?
                             ): Boolean {
                                 val targetUrl = request?.url?.toString() ?: return false
-                                if (adBlockEnabled) {
-                                    if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
-                                        blockedCount++
-                                        return true
-                                    }
-                                    if (AdBlocker.shouldBlock(targetUrl, isMainFrame = request.isForMainFrame)) {
-                                        blockedCount++
-                                        return true
-                                    }
+                                if (!targetUrl.startsWith("http://", ignoreCase = true) &&
+                                    !targetUrl.startsWith("https://", ignoreCase = true)
+                                ) {
+                                    if (adBlockEnabled) blockedCount++
+                                    return true
+                                }
+                                if (adBlockEnabled && AdBlocker.shouldBlock(targetUrl, isMainFrame = request.isForMainFrame)) {
+                                    blockedCount++
+                                    return true
                                 }
                                 return false
                             }
@@ -286,22 +391,19 @@ fun BrowserSnifferScreen(
                                 val reqUrl = request?.url?.toString()
                                 if (!reqUrl.isNullOrBlank()) {
                                     if (adBlockEnabled && AdBlocker.shouldBlock(reqUrl, isMainFrame = request.isForMainFrame)) {
-                                        blockedCount++
+                                        view?.post { blockedCount++ }
                                         return WebResourceResponse(
                                             "text/plain",
                                             "utf-8",
                                             ByteArrayInputStream(ByteArray(0))
                                         )
                                     }
-                                    if (isSniffableMediaUrl(reqUrl)) {
-                                        val cookie = runCatching {
-                                            CookieManager.getInstance().getCookie(reqUrl)
-                                        }.getOrNull()
-                                        val headers = buildMap {
-                                            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                                            request.requestHeaders?.get("Referer")?.let { put("Referer", it) }
-                                            request.requestHeaders?.get("User-Agent")?.let { put("User-Agent", it) }
-                                        }
+                                    if (BrowserSnifferHelper.isSniffableMediaUrl(reqUrl)) {
+                                        val headers = buildHeadersForUrl(
+                                            url = reqUrl,
+                                            explicitReferer = request.requestHeaders?.get("Referer"),
+                                            explicitUa = request.requestHeaders?.get("User-Agent")
+                                        )
                                         val name = LinkResolver.extractFileName(null, reqUrl, null)
                                         onSniffedLink(
                                             SniffedLink(
@@ -311,6 +413,17 @@ fun BrowserSnifferScreen(
                                                 headers = headers
                                             )
                                         )
+                                    } else {
+                                        val goFilePage = BrowserSnifferHelper.extractGoFilePageUrlFromApiRequest(reqUrl)
+                                        if (goFilePage != null) {
+                                            sniffPageIfSupported(goFilePage, null)
+                                        } else if (BrowserSnifferHelper.isMegaBackgroundRequest(reqUrl)) {
+                                            view?.post {
+                                                val pageUrl = view.url?.takeIf { it.isNotBlank() }
+                                                    ?: currentPageUrlRef.get()
+                                                sniffPageIfSupported(pageUrl, view.title)
+                                            }
+                                        }
                                     }
                                 }
                                 return super.shouldInterceptRequest(view, request)
@@ -319,23 +432,42 @@ fun BrowserSnifferScreen(
 
                         setDownloadListener(
                             DownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-                                val cookie = runCatching {
-                                    CookieManager.getInstance().getCookie(url)
-                                }.getOrNull()
-                                val headers = buildMap {
-                                    if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                                    if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
-                                }
-                                val name = LinkResolver.extractFileName(contentDisposition, url, mimetype)
-                                onSniffedLink(
-                                    SniffedLink(
-                                        url = url,
-                                        fileName = name,
-                                        mimeType = mimetype,
-                                        headers = headers
+                                val currentPage = webViewRef?.url?.takeIf { it.isNotBlank() }
+                                    ?: currentPageUrlRef.get()
+                                    ?: addressText
+                                val targetUrl = BrowserSnifferHelper.resolveDownloadListenerTarget(
+                                    downloadUrl = url,
+                                    currentPageUrl = currentPage
+                                ) ?: return@DownloadListener
+
+                                if (targetUrl != url) {
+                                    val headers = buildHeadersForUrl(
+                                        url = targetUrl,
+                                        explicitReferer = targetUrl,
+                                        explicitUa = userAgent
                                     )
-                                )
-                                onGrabUrl(url, headers)
+                                    BrowserSnifferHelper.buildSniffedLinkForPage(
+                                        url = targetUrl,
+                                        pageTitle = webViewRef?.title,
+                                        headers = headers
+                                    )?.let { onSniffedLink(it) }
+                                    onGrabUrl(targetUrl, headers)
+                                } else {
+                                    val headers = buildHeadersForUrl(
+                                        url = targetUrl,
+                                        explicitUa = userAgent
+                                    )
+                                    val name = LinkResolver.extractFileName(contentDisposition, targetUrl, mimetype)
+                                    onSniffedLink(
+                                        SniffedLink(
+                                            url = targetUrl,
+                                            fileName = name,
+                                            mimeType = mimetype ?: LinkResolver.guessMimeFromFileName(name),
+                                            headers = headers
+                                        )
+                                    )
+                                    onGrabUrl(targetUrl, headers)
+                                }
                             }
                         )
 
@@ -438,11 +570,4 @@ fun BrowserSnifferScreen(
             }
         }
     }
-}
-
-private fun isSniffableMediaUrl(url: String): Boolean {
-    val clean = url.substringBefore('?').substringBefore('#').lowercase()
-    val ext = clean.substringAfterLast('.', "")
-    return ext in SNIFF_EXTENSIONS ||
-        url.contains("gofile.io/download", ignoreCase = true)
 }

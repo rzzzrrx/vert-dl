@@ -79,9 +79,8 @@ object BatchUrlParser {
         val pathOnly = trimmed.substringBefore('?').substringBefore('#').lowercase()
         return when {
             trimmed.startsWith("ftp://", ignoreCase = true) -> SourceType.FTP
-            trimmed.contains("mega.nz/", ignoreCase = true) ||
-                trimmed.contains("mega.co.nz/", ignoreCase = true) -> SourceType.MEGA
-            trimmed.contains("gofile.io/", ignoreCase = true) -> SourceType.GOFILE
+            LinkResolver.isMegaUrl(trimmed) -> SourceType.MEGA
+            LinkResolver.isGoFileUrl(trimmed) -> SourceType.GOFILE
             isBilibiliUrl(trimmed) || LinkResolver.isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH

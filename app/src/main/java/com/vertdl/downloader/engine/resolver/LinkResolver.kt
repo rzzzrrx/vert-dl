@@ -18,8 +18,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -52,7 +55,10 @@ data class ResolvedMedia(
 
 class LinkResolver(
     private val httpClient: OkHttpClient,
-    private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine()
+    private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine(),
+    private val goFileTokenProvider: GoFileWebsiteTokenProvider = FallbackGoFileWebsiteTokenProvider(),
+    private val goFileApiBaseUrl: String = "https://api.gofile.io",
+    private val megaApiUrl: String = "https://g.api.mega.nz/cs"
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -68,8 +74,8 @@ class LinkResolver(
         val activeClient = httpClientOverride ?: httpClient
         val trimmed = url.trim()
         when (detectSourceType(trimmed)) {
-            SourceType.MEGA -> listOf(resolveMega(trimmed, userAgent, activeClient))
-            SourceType.GOFILE -> resolveGoFile(trimmed, password, userAgent, activeClient)
+            SourceType.MEGA -> resolveMega(trimmed, userAgent, activeClient)
+            SourceType.GOFILE -> resolveGoFile(trimmed, password, customHeaders, userAgent, activeClient)
             SourceType.FTP -> listOf(resolveFtp(trimmed, proxyConfig))
             SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent, activeClient))
             SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent, activeClient))
@@ -83,20 +89,14 @@ class LinkResolver(
         val pathOnly = trimmed.substringBefore('?').substringBefore('#').lowercase()
         return when {
             trimmed.startsWith("ftp://", ignoreCase = true) -> SourceType.FTP
-            isMegaUrl(trimmed) -> SourceType.MEGA
-            isGoFileUrl(trimmed) -> SourceType.GOFILE
+            Companion.isMegaUrl(trimmed) -> SourceType.MEGA
+            Companion.isGoFileUrl(trimmed) -> SourceType.GOFILE
             isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH
             else -> SourceType.DIRECT
         }
     }
-
-    private fun isMegaUrl(url: String): Boolean =
-        url.contains("mega.nz/", ignoreCase = true) || url.contains("mega.co.nz/", ignoreCase = true)
-
-    private fun isGoFileUrl(url: String): Boolean =
-        url.contains("gofile.io/", ignoreCase = true)
 
     private suspend fun resolveFtp(url: String, proxyConfig: ProxyConfig? = null): ResolvedMedia {
         val target = FtpDownloadEngine.parseFtpUrl(url)
@@ -196,23 +196,41 @@ class LinkResolver(
     }
 
     /**
-     * Resolves public Mega.nz file links:
+     * Resolves public Mega.nz file, embed, and folder links:
      * - https://mega.nz/file/<id>#<key>
+     * - https://mega.nz/embed/<id>#<key>
      * - https://mega.nz/#!<id>!<key>
+     * - https://mega.nz/folder/<folderId>#<key>[/file/<fileId> | /folder/<subFolderId>]
+     * - https://mega.nz/#F!<folderId>!<key>[!<fileId>]
      */
     internal fun resolveMega(
         url: String,
         userAgent: String,
         activeClient: OkHttpClient = httpClient
-    ): ResolvedMedia {
-        val parsed = parseMegaUrl(url)
+    ): List<ResolvedMedia> {
+        val target = parseMegaLink(url)
             ?: throw LinkResolutionException(
                 FailureCategory.RESOLVER_FAILED,
                 "Mega",
-                "Unsupported Mega URL format. Expected https://mega.nz/file/<id>#<key>"
+                "Unsupported Mega URL format. Expected https://mega.nz/file/<id>#<key> or https://mega.nz/folder/<id>#<key>"
             )
 
-        val fileKey = runCatching { MegaCrypto.parseFileKey(parsed.key) }.getOrElse { err ->
+        return when (target) {
+            is ParsedMegaTarget.File -> listOf(
+                resolveMegaFile(url, target.fileId, target.key, userAgent, activeClient)
+            )
+            is ParsedMegaTarget.Folder -> resolveMegaFolder(url, target, userAgent, activeClient)
+        }
+    }
+
+    private fun resolveMegaFile(
+        url: String,
+        fileId: String,
+        key: String,
+        userAgent: String,
+        activeClient: OkHttpClient
+    ): ResolvedMedia {
+        val fileKey = runCatching { MegaCrypto.parseFileKey(key) }.getOrElse { err ->
             throw LinkResolutionException(
                 FailureCategory.RESOLVER_FAILED,
                 "Mega",
@@ -220,14 +238,259 @@ class LinkResolver(
                 err
             )
         }
-        val payload = """[{"a":"g","g":1,"p":"${parsed.fileId}"}]"""
+        val payload = buildJsonArray {
+            addJsonObject {
+                put("a", "g")
+                put("g", 1)
+                put("p", fileId)
+            }
+        }.toString()
+        val bodyText = executeMegaApiPost(
+            queryParams = "id=1",
+            payload = payload,
+            userAgent = userAgent,
+            activeClient = activeClient
+        )
+
+        val root = json.parseToJsonElement(bodyText)
+        if (root is JsonArray && root.isNotEmpty()) {
+            val first = root[0]
+            if (first is JsonObject) {
+                val errCode = first["e"]?.jsonPrimitive?.intOrNull
+                if (errCode != null && errCode < 0) {
+                    throw megaErrorToException(errCode)
+                }
+                val directUrl = first["g"]?.jsonPrimitive?.contentOrNull
+                    ?: throw LinkResolutionException(
+                        FailureCategory.RESOLVER_FAILED,
+                        "Mega",
+                        "Mega did not return a download URL"
+                    )
+                val size = first["s"]?.jsonPrimitive?.longOrNull ?: -1L
+                val attrB64 = first["at"]?.jsonPrimitive?.contentOrNull
+                val fileName = attrB64?.let { MegaCrypto.decryptFileName(it, fileKey.aesKey) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "mega_${fileId}.bin"
+
+                return ResolvedMedia(
+                    originalUrl = url,
+                    directUrl = directUrl,
+                    fileName = sanitizeFileName(fileName),
+                    totalBytes = size,
+                    supportsRange = true,
+                    mimeType = guessMimeFromFileName(fileName),
+                    headers = mapOf("User-Agent" to userAgent),
+                    sourceType = SourceType.MEGA,
+                    megaKeyHex = fileKey.aesKeyHex(),
+                    megaNonceHex = fileKey.nonceHex()
+                )
+            } else {
+                val errCode = first.jsonPrimitive.intOrNull
+                if (errCode != null && errCode < 0) {
+                    throw megaErrorToException(errCode)
+                }
+            }
+        }
+        throw LinkResolutionException(
+            FailureCategory.RESOLVER_FAILED,
+            "Mega",
+            "Unexpected Mega API response"
+        )
+    }
+
+    private data class MegaFolderFileNode(
+        val handle: String,
+        val fileName: String,
+        val size: Long,
+        val fileKey: MegaFileKey
+    )
+
+    private fun resolveMegaFolder(
+        originalUrl: String,
+        target: ParsedMegaTarget.Folder,
+        userAgent: String,
+        activeClient: OkHttpClient
+    ): List<ResolvedMedia> {
+        val folderKey = runCatching { MegaCrypto.parseFolderKey(target.key) }.getOrElse { err ->
+            throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Mega",
+                err.message ?: "Invalid Mega folder key in URL",
+                err
+            )
+        }
+
+        val listPayload = buildJsonArray {
+            addJsonObject {
+                put("a", "f")
+                put("c", 1)
+                put("r", 1)
+                put("ca", 1)
+            }
+        }.toString()
+        val listBody = executeMegaApiPost(
+            queryParams = "id=1&n=${target.folderId}",
+            payload = listPayload,
+            userAgent = userAgent,
+            activeClient = activeClient
+        )
+
+        val root = json.parseToJsonElement(listBody)
+        if (root !is JsonArray || root.isEmpty()) {
+            throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "Mega", "Unexpected Mega folder API response")
+        }
+        val first = root[0]
+        if (first !is JsonObject) {
+            val errCode = first.jsonPrimitive.intOrNull
+            if (errCode != null && errCode < 0) throw megaErrorToException(errCode)
+            throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "Mega", "Unexpected Mega folder response")
+        }
+        val errCode = first["e"]?.jsonPrimitive?.intOrNull
+        if (errCode != null && errCode < 0) throw megaErrorToException(errCode)
+
+        val rawNodes = first["f"]?.jsonArray?.mapNotNull { it as? JsonObject }.orEmpty()
+        if (rawNodes.isEmpty()) {
+            throw LinkResolutionException(FailureCategory.FILE_NOT_FOUND, "Mega", "Mega folder is empty or inaccessible")
+        }
+
+        val allowedHandles: Set<String>? = when {
+            !target.targetFileId.isNullOrBlank() -> setOf(target.targetFileId)
+            !target.targetSubFolderId.isNullOrBlank() -> {
+                val childrenByParent = mutableMapOf<String, MutableList<String>>()
+                rawNodes.forEach { node ->
+                    val h = node["h"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                    val p = node["p"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                    childrenByParent.getOrPut(p) { mutableListOf() }.add(h)
+                }
+                val collected = HashSet<String>()
+                val queue = ArrayDeque<String>()
+                queue.add(target.targetSubFolderId)
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    if (!collected.add(cur)) continue
+                    childrenByParent[cur]?.forEach { queue.addLast(it) }
+                }
+                collected
+            }
+            else -> null
+        }
+
+        val fileNodes = mutableListOf<MegaFolderFileNode>()
+        for (node in rawNodes) {
+            if (fileNodes.size >= MAX_MEGA_FOLDER_FILES) break
+            val nodeType = node["t"]?.jsonPrimitive?.intOrNull ?: continue
+            if (nodeType != 0) continue
+            val handle = node["h"]?.jsonPrimitive?.contentOrNull ?: continue
+            if (allowedHandles != null && handle !in allowedHandles) continue
+            val keyField = node["k"]?.jsonPrimitive?.contentOrNull ?: continue
+            val fileKey = MegaCrypto.decryptFileNodeKey(
+                nodeKeyField = keyField,
+                folderAesKey = folderKey,
+                preferredPrefix = target.folderId
+            ) ?: continue
+            val attrB64 = node["a"]?.jsonPrimitive?.contentOrNull
+            val fileName = attrB64?.let { MegaCrypto.decryptFileName(it, fileKey.aesKey) }
+                ?.takeIf { it.isNotBlank() }
+                ?: "mega_${handle}.bin"
+            val size = node["s"]?.jsonPrimitive?.longOrNull ?: -1L
+            fileNodes += MegaFolderFileNode(
+                handle = handle,
+                fileName = fileName,
+                size = size,
+                fileKey = fileKey
+            )
+        }
+
+        if (fileNodes.isEmpty()) {
+            throw LinkResolutionException(
+                FailureCategory.FILE_NOT_FOUND,
+                "Mega",
+                "No downloadable files found in Mega folder"
+            )
+        }
+
+        val results = mutableListOf<ResolvedMedia>()
+        var requestSeq = 2
+        for (batch in fileNodes.chunked(25)) {
+            val dlPayload = buildJsonArray {
+                batch.forEach { fn ->
+                    addJsonObject {
+                        put("a", "g")
+                        put("g", 1)
+                        put("n", fn.handle)
+                    }
+                }
+            }.toString()
+            val dlBody = executeMegaApiPost(
+                queryParams = "id=${requestSeq++}&n=${target.folderId}",
+                payload = dlPayload,
+                userAgent = userAgent,
+                activeClient = activeClient
+            )
+            val dlRoot = json.parseToJsonElement(dlBody)
+            if (dlRoot !is JsonArray) continue
+
+            batch.forEachIndexed { idx, fn ->
+                val item = dlRoot.getOrNull(idx) ?: return@forEachIndexed
+                if (item is JsonObject) {
+                    val itemErr = item["e"]?.jsonPrimitive?.intOrNull
+                    if (itemErr != null && itemErr < 0) {
+                        if (batch.size == 1) throw megaErrorToException(itemErr)
+                        return@forEachIndexed
+                    }
+                    val directUrl = item["g"]?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+                    val perFileOriginalUrl = if (!target.targetFileId.isNullOrBlank()) {
+                        originalUrl
+                    } else {
+                        "https://mega.nz/folder/${target.folderId}#${target.key}/file/${fn.handle}"
+                    }
+                    results += ResolvedMedia(
+                        originalUrl = perFileOriginalUrl,
+                        directUrl = directUrl,
+                        fileName = sanitizeFileName(fn.fileName),
+                        totalBytes = fn.size,
+                        supportsRange = true,
+                        mimeType = guessMimeFromFileName(fn.fileName),
+                        headers = mapOf("User-Agent" to userAgent),
+                        sourceType = SourceType.MEGA,
+                        megaKeyHex = fn.fileKey.aesKeyHex(),
+                        megaNonceHex = fn.fileKey.nonceHex()
+                    )
+                } else {
+                    val itemErr = item.jsonPrimitive.intOrNull
+                    if (itemErr != null && itemErr < 0 && batch.size == 1) {
+                        throw megaErrorToException(itemErr)
+                    }
+                }
+            }
+        }
+
+        if (results.isEmpty()) {
+            throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Mega",
+                "Mega did not return download URLs for folder items"
+            )
+        }
+        return results
+    }
+
+    private fun executeMegaApiPost(
+        queryParams: String,
+        payload: String,
+        userAgent: String,
+        activeClient: OkHttpClient
+    ): String {
+        val separator = if (megaApiUrl.contains('?')) '&' else '?'
         val request = Request.Builder()
-            .url("https://g.api.mega.nz/cs?id=1")
+            .url("$megaApiUrl$separator$queryParams")
             .header("User-Agent", userAgent)
+            .header("Origin", "https://mega.nz")
+            .header("Referer", "https://mega.nz/")
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
-        val bodyText = activeClient.newCall(request).execute().use { resp ->
+        return activeClient.newCall(request).execute().use { resp ->
             if (resp.code == 429) {
                 throw LinkResolutionException(FailureCategory.RATE_LIMITED, "Mega", "Mega API rate-limited (HTTP 429)")
             }
@@ -244,51 +507,6 @@ class LinkResolver(
                 "Empty Mega API response"
             )
         }
-
-        val root = json.parseToJsonElement(bodyText)
-        if (root is JsonArray && root.isNotEmpty()) {
-            val first = root[0]
-            if (first is JsonObject) {
-                val errCode = first["e"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                if (errCode != null && errCode < 0) {
-                    throw megaErrorToException(errCode)
-                }
-                val directUrl = first["g"]?.jsonPrimitive?.contentOrNull
-                    ?: throw LinkResolutionException(
-                        FailureCategory.RESOLVER_FAILED,
-                        "Mega",
-                        "Mega did not return a download URL"
-                    )
-                val size = first["s"]?.jsonPrimitive?.longOrNull ?: -1L
-                val attrB64 = first["at"]?.jsonPrimitive?.contentOrNull
-                val fileName = attrB64?.let { MegaCrypto.decryptFileName(it, fileKey.aesKey) }
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "mega_${parsed.fileId}.bin"
-
-                return ResolvedMedia(
-                    originalUrl = url,
-                    directUrl = directUrl,
-                    fileName = sanitizeFileName(fileName),
-                    totalBytes = size,
-                    supportsRange = true,
-                    mimeType = guessMimeFromFileName(fileName),
-                    headers = mapOf("User-Agent" to userAgent),
-                    sourceType = SourceType.MEGA,
-                    megaKeyHex = fileKey.aesKeyHex(),
-                    megaNonceHex = fileKey.nonceHex()
-                )
-            } else {
-                val errCode = first.jsonPrimitive.contentOrNull?.toIntOrNull()
-                if (errCode != null && errCode < 0) {
-                    throw megaErrorToException(errCode)
-                }
-            }
-        }
-        throw LinkResolutionException(
-            FailureCategory.RESOLVER_FAILED,
-            "Mega",
-            "Unexpected Mega API response"
-        )
     }
 
     private fun megaErrorToException(errCode: Int): LinkResolutionException {
@@ -305,11 +523,13 @@ class LinkResolver(
     }
 
     /**
-     * Resolves GoFile links (`https://gofile.io/d/<contentId>`) using a guest account token.
+     * Resolves GoFile links (`https://gofile.io/d/<contentId>`) using a guest (or browser)
+     * account token and a live `X-Website-Token` generated from GoFile's `/js/wt.obf.js`.
      */
-    internal fun resolveGoFile(
+    internal suspend fun resolveGoFile(
         url: String,
         password: String?,
+        customHeaders: Map<String, String> = emptyMap(),
         userAgent: String,
         activeClient: OkHttpClient = httpClient
     ): List<ResolvedMedia> {
@@ -320,50 +540,219 @@ class LinkResolver(
                 "Could not extract GoFile content ID from URL"
             )
 
-        val token = createGoFileGuestToken(userAgent, activeClient)
+        val effectiveRequestUa = findHeaderIgnoreCase(customHeaders, "User-Agent")
+            ?.takeIf { it.isNotBlank() }
+            ?: userAgent
+        val passwordHash = password?.takeIf { it.isNotBlank() }?.let { sha256Hex(it) }
 
+        var token = extractGoFileAccountToken(customHeaders)
+            ?: createGoFileGuestToken(effectiveRequestUa, activeClient)
+        var signature = goFileTokenProvider.generateWebsiteToken(token, effectiveRequestUa, activeClient)
+
+        var firstResponse = executeGoFileContentRequest(
+            contentId = contentId,
+            page = 1,
+            passwordHash = passwordHash,
+            token = token,
+            signature = signature,
+            activeClient = activeClient
+        )
+
+        if (shouldRetryGoFileAuth(firstResponse.httpCode, firstResponse.bodyText)) {
+            goFileTokenProvider.invalidateCache()
+            token = createGoFileGuestToken(effectiveRequestUa, activeClient)
+            signature = goFileTokenProvider.generateWebsiteToken(token, effectiveRequestUa, activeClient)
+            firstResponse = executeGoFileContentRequest(
+                contentId = contentId,
+                page = 1,
+                passwordHash = passwordHash,
+                token = token,
+                signature = signature,
+                activeClient = activeClient
+            )
+        }
+
+        ensureGoFileHttpSuccess(firstResponse)
+
+        val collectedFiles = mutableListOf<ResolvedMedia>()
+        val visitedFolders = hashSetOf(contentId)
+        collectGoFileFolderRecursive(
+            originalUrl = url,
+            folderId = contentId,
+            initialPageBody = firstResponse.bodyText,
+            passwordHash = passwordHash,
+            token = token,
+            signature = signature,
+            activeClient = activeClient,
+            depth = 0,
+            visitedFolders = visitedFolders,
+            collectedFiles = collectedFiles
+        )
+
+        if (collectedFiles.isEmpty()) {
+            throw LinkResolutionException(
+                FailureCategory.FILE_NOT_FOUND,
+                "GoFile",
+                "No downloadable files found in GoFile link (folder may require a password or be empty)"
+            )
+        }
+        return collectedFiles
+    }
+
+    private fun collectGoFileFolderRecursive(
+        originalUrl: String,
+        folderId: String,
+        initialPageBody: String?,
+        passwordHash: String?,
+        token: String,
+        signature: GoFileWtSignature,
+        activeClient: OkHttpClient,
+        depth: Int,
+        visitedFolders: MutableSet<String>,
+        collectedFiles: MutableList<ResolvedMedia>
+    ) {
+        var page = 1
+        val childFolderIds = mutableListOf<String>()
+        while (page <= MAX_GOFILE_PAGES && collectedFiles.size < MAX_GOFILE_FILES) {
+            val body = if (page == 1 && initialPageBody != null) {
+                initialPageBody
+            } else {
+                val resp = executeGoFileContentRequest(
+                    contentId = folderId,
+                    page = page,
+                    passwordHash = passwordHash,
+                    token = token,
+                    signature = signature,
+                    activeClient = activeClient
+                )
+                ensureGoFileHttpSuccess(resp)
+                resp.bodyText
+            }
+            val parsed = parseGoFilePage(
+                originalUrl = originalUrl,
+                bodyText = body,
+                token = token,
+                userAgent = signature.userAgent
+            )
+            for (file in parsed.files) {
+                if (collectedFiles.size >= MAX_GOFILE_FILES) break
+                collectedFiles += file
+            }
+            childFolderIds += parsed.subfolderIds
+            if (!parsed.hasNextPage) break
+            page++
+        }
+
+        if (depth < MAX_GOFILE_FOLDER_DEPTH && collectedFiles.size < MAX_GOFILE_FILES) {
+            for (subId in childFolderIds) {
+                if (collectedFiles.size >= MAX_GOFILE_FILES) break
+                if (!visitedFolders.add(subId)) continue
+                runCatching {
+                    collectGoFileFolderRecursive(
+                        originalUrl = originalUrl,
+                        folderId = subId,
+                        initialPageBody = null,
+                        passwordHash = passwordHash,
+                        token = token,
+                        signature = signature,
+                        activeClient = activeClient,
+                        depth = depth + 1,
+                        visitedFolders = visitedFolders,
+                        collectedFiles = collectedFiles
+                    )
+                }
+            }
+        }
+    }
+
+    private data class GoFileHttpResponse(
+        val httpCode: Int,
+        val bodyText: String
+    )
+
+    private data class GoFileParsedPage(
+        val files: List<ResolvedMedia>,
+        val subfolderIds: List<String>,
+        val hasNextPage: Boolean
+    )
+
+    private fun executeGoFileContentRequest(
+        contentId: String,
+        page: Int,
+        passwordHash: String?,
+        token: String,
+        signature: GoFileWtSignature,
+        activeClient: OkHttpClient
+    ): GoFileHttpResponse {
+        val base = goFileApiBaseUrl.trimEnd('/')
         val apiUrl = buildString {
-            append("https://api.gofile.io/contents/")
+            append(base)
+            append("/contents/")
             append(contentId)
-            append("?wt=4fd6sg89d7s6")
-            if (!password.isNullOrBlank()) {
+            append("?page=")
+            append(page)
+            append("&pageSize=100&sortField=name&sortDirection=1")
+            if (!passwordHash.isNullOrBlank()) {
                 append("&password=")
-                append(sha256Hex(password))
+                append(passwordHash)
             }
         }
 
         val request = Request.Builder()
             .url(apiUrl)
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", userAgent)
+            .header("X-Website-Token", signature.websiteToken)
+            .header("X-BL", signature.browserLanguage)
+            .header("User-Agent", signature.userAgent)
+            .header("Origin", "https://gofile.io")
+            .header("Referer", "https://gofile.io/")
+            .header("Accept", "*/*")
             .get()
             .build()
 
-        val bodyText = activeClient.newCall(request).execute().use { resp ->
-            when (resp.code) {
-                404 -> throw LinkResolutionException(FailureCategory.FILE_NOT_FOUND, "GoFile", "GoFile link not found (HTTP 404)")
-                429 -> throw LinkResolutionException(FailureCategory.RATE_LIMITED, "GoFile", "GoFile API rate-limited (HTTP 429)")
+        return activeClient.newCall(request).execute().use { resp ->
+            GoFileHttpResponse(
+                httpCode = resp.code,
+                bodyText = resp.body?.string().orEmpty()
+            )
+        }
+    }
+
+    private fun shouldRetryGoFileAuth(httpCode: Int, bodyText: String): Boolean {
+        if (httpCode == 401 || httpCode == 403) return true
+        val apiStatus = runCatching {
+            json.parseToJsonElement(bodyText).jsonObject["status"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull() ?: return false
+        return apiStatus in GOFILE_AUTH_RETRY_STATUSES
+    }
+
+    private fun ensureGoFileHttpSuccess(resp: GoFileHttpResponse) {
+        when (resp.httpCode) {
+            404 -> throw LinkResolutionException(FailureCategory.FILE_NOT_FOUND, "GoFile", "GoFile link not found (HTTP 404)")
+            429 -> throw LinkResolutionException(FailureCategory.RATE_LIMITED, "GoFile", "GoFile API rate-limited (HTTP 429)")
+        }
+        if (resp.httpCode !in 200..299) {
+            val apiStatus = runCatching {
+                json.parseToJsonElement(resp.bodyText).jsonObject["status"]?.jsonPrimitive?.contentOrNull
+            }.getOrNull()
+            val detail = if (!apiStatus.isNullOrBlank()) {
+                "GoFile API returned HTTP ${resp.httpCode} ($apiStatus)"
+            } else {
+                "GoFile API returned HTTP ${resp.httpCode}"
             }
-            if (!resp.isSuccessful) {
-                throw LinkResolutionException(
-                    FailureCategory.RESOLVER_FAILED,
-                    "GoFile",
-                    "GoFile API returned HTTP ${resp.code}"
-                )
-            }
-            resp.body?.string() ?: throw LinkResolutionException(
+            throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "GoFile",
+                detail
+            )
+        }
+        if (resp.bodyText.isBlank()) {
+            throw LinkResolutionException(
                 FailureCategory.RESOLVER_FAILED,
                 "GoFile",
                 "Empty GoFile API response"
             )
         }
-
-        return parseGoFileContentResponse(
-            originalUrl = url,
-            bodyText = bodyText,
-            token = token,
-            userAgent = userAgent
-        )
     }
 
     internal fun parseGoFileContentResponse(
@@ -372,13 +761,30 @@ class LinkResolver(
         token: String,
         userAgent: String
     ): List<ResolvedMedia> {
+        val parsed = parseGoFilePage(originalUrl, bodyText, token, userAgent)
+        if (parsed.files.isEmpty()) {
+            throw LinkResolutionException(
+                FailureCategory.FILE_NOT_FOUND,
+                "GoFile",
+                "No downloadable files found in GoFile link (folder may require a password or be empty)"
+            )
+        }
+        return parsed.files
+    }
+
+    private fun parseGoFilePage(
+        originalUrl: String,
+        bodyText: String,
+        token: String,
+        userAgent: String
+    ): GoFileParsedPage {
         val root = json.parseToJsonElement(bodyText).jsonObject
         val status = root["status"]?.jsonPrimitive?.contentOrNull
         if (status != "ok") {
-            val cat = if (status?.contains("notFound", ignoreCase = true) == true) {
-                FailureCategory.FILE_NOT_FOUND
-            } else {
-                FailureCategory.RESOLVER_FAILED
+            val cat = when {
+                status?.contains("notFound", ignoreCase = true) == true -> FailureCategory.FILE_NOT_FOUND
+                status?.contains("rateLimit", ignoreCase = true) == true -> FailureCategory.RATE_LIMITED
+                else -> FailureCategory.RESOLVER_FAILED
             }
             throw LinkResolutionException(cat, "GoFile", "GoFile error status: ${status ?: "unknown"}")
         }
@@ -386,60 +792,115 @@ class LinkResolver(
         val data = root["data"]?.jsonObject
             ?: throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "GoFile", "GoFile response missing data object")
 
+        if (data["canAccess"]?.jsonPrimitive?.booleanOrNull == false) {
+            val requiresPassword = data["password"]?.jsonPrimitive?.booleanOrNull == true
+            val passwordStatus = data["passwordStatus"]?.jsonPrimitive?.contentOrNull
+            val isPublic = data["public"]?.jsonPrimitive?.booleanOrNull
+            val hasExpire = data["expire"]?.jsonPrimitive?.contentOrNull?.let {
+                it.isNotBlank() && it != "null" && it != "false" && it != "0"
+            } == true
+            when {
+                requiresPassword && passwordStatus == "passwordWrong" -> throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "GoFile",
+                    "Wrong GoFile password"
+                )
+                requiresPassword -> throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "GoFile",
+                    "GoFile link requires a password"
+                )
+                isPublic == false -> throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "GoFile",
+                    "GoFile folder is private"
+                )
+                hasExpire -> throw LinkResolutionException(
+                    FailureCategory.FILE_NOT_FOUND,
+                    "GoFile",
+                    "GoFile link has expired"
+                )
+                else -> throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "GoFile",
+                    "Access denied to GoFile content"
+                )
+            }
+        }
+
         val results = mutableListOf<ResolvedMedia>()
+        val subfolderIds = mutableListOf<String>()
         val headers = mapOf(
             "Cookie" to "accountToken=$token",
             "User-Agent" to userAgent,
             "Referer" to "https://gofile.io/"
         )
 
-        fun collectFile(obj: JsonObject) {
+        fun collectChild(obj: JsonObject) {
             val type = obj["type"]?.jsonPrimitive?.contentOrNull
-            if (type == "file") {
-                val link = obj["link"]?.jsonPrimitive?.contentOrNull ?: return
-                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "gofile_download.bin"
-                val size = obj["size"]?.jsonPrimitive?.longOrNull ?: -1L
-                val mime = obj["mimetype"]?.jsonPrimitive?.contentOrNull
-                results += ResolvedMedia(
-                    originalUrl = originalUrl,
-                    directUrl = link,
-                    fileName = sanitizeFileName(name),
-                    totalBytes = size,
-                    supportsRange = true,
-                    mimeType = mime ?: guessMimeFromFileName(name),
-                    headers = headers,
-                    sourceType = SourceType.GOFILE
-                )
+            when (type) {
+                "file" -> {
+                    val link = obj["link"]?.jsonPrimitive?.contentOrNull ?: return
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "gofile_download.bin"
+                    val size = obj["size"]?.jsonPrimitive?.longOrNull ?: -1L
+                    val mime = obj["mimetype"]?.jsonPrimitive?.contentOrNull
+                    results += ResolvedMedia(
+                        originalUrl = originalUrl,
+                        directUrl = link,
+                        fileName = sanitizeFileName(name),
+                        totalBytes = size,
+                        supportsRange = true,
+                        mimeType = mime ?: guessMimeFromFileName(name),
+                        headers = headers,
+                        sourceType = SourceType.GOFILE
+                    )
+                }
+                "folder" -> {
+                    val subId = obj["id"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["code"]?.jsonPrimitive?.contentOrNull
+                    if (!subId.isNullOrBlank()) {
+                        subfolderIds += subId
+                    }
+                }
             }
         }
 
-        val children = data["children"]?.jsonObject
-        if (children != null && children.isNotEmpty()) {
-            children.values.forEach { child ->
-                if (child is JsonObject) collectFile(child)
+        val childrenElement = data["children"]
+        when {
+            childrenElement is JsonObject && childrenElement.isNotEmpty() -> {
+                childrenElement.values.forEach { child ->
+                    if (child is JsonObject) collectChild(child)
+                }
             }
-        } else {
-            collectFile(data)
+            childrenElement is JsonArray && childrenElement.isNotEmpty() -> {
+                childrenElement.forEach { child ->
+                    if (child is JsonObject) collectChild(child)
+                }
+            }
+            else -> collectChild(data)
         }
 
-        if (results.isEmpty()) {
-            throw LinkResolutionException(
-                FailureCategory.FILE_NOT_FOUND,
-                "GoFile",
-                "No downloadable files found in GoFile link (folder may require a password or be empty)"
-            )
-        }
-        return results
+        val metadata = root["metadata"]?.jsonObject
+        val hasNextPage = metadata?.get("hasNextPage")?.jsonPrimitive?.booleanOrNull == true
+        return GoFileParsedPage(
+            files = results,
+            subfolderIds = subfolderIds,
+            hasNextPage = hasNextPage
+        )
     }
 
     private fun createGoFileGuestToken(
         userAgent: String,
         activeClient: OkHttpClient = httpClient
     ): String {
+        val base = goFileApiBaseUrl.trimEnd('/')
         val req = Request.Builder()
-            .url("https://api.gofile.io/accounts")
+            .url("$base/accounts")
             .header("User-Agent", userAgent)
-            .post(buildJsonObject { }.toString().toRequestBody("application/json".toMediaType()))
+            .header("Origin", "https://gofile.io")
+            .header("Referer", "https://gofile.io/")
+            .header("Accept", "*/*")
+            .post(ByteArray(0).toRequestBody(null))
             .build()
 
         val bodyText = activeClient.newCall(req).execute().use { resp ->
@@ -599,12 +1060,36 @@ class LinkResolver(
     }
 
     companion object {
+        private const val MAX_GOFILE_PAGES = 20
+        private const val MAX_GOFILE_FOLDER_DEPTH = 3
+        private const val MAX_GOFILE_FILES = 200
+        private const val MAX_MEGA_FOLDER_FILES = 200
+
+        private val GOFILE_AUTH_RETRY_STATUSES = setOf(
+            "error-notPremium",
+            "error-token",
+            "error-wrongToken",
+            "error-accountId"
+        )
+
         private val MEGA_FILE_REGEX =
-            Regex("""mega(?:\.co)?\.nz/file/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)""")
+            Regex("""mega(?:\.co)?\.nz/(?:file|embed)/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
         private val MEGA_LEGACY_REGEX =
-            Regex("""mega(?:\.co)?\.nz/#!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)""")
+            Regex("""mega(?:\.co)?\.nz/#!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        private val MEGA_FOLDER_REGEX =
+            Regex(
+                """mega(?:\.co)?\.nz/folder/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)(?:/(file|folder)/([A-Za-z0-9_-]+))?""",
+                RegexOption.IGNORE_CASE
+            )
+        private val MEGA_LEGACY_FOLDER_REGEX =
+            Regex(
+                """mega(?:\.co)?\.nz/#F!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)(?:!([A-Za-z0-9_-]+))?""",
+                RegexOption.IGNORE_CASE
+            )
         private val GOFILE_REGEX =
-            Regex("""gofile\.io/d/([A-Za-z0-9_-]+)""")
+            Regex("""(?:^|://|[/.])gofile\.io/d/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        private val GOFILE_ACCOUNT_TOKEN_COOKIE =
+            Regex("""(?:^|;\s*)accountToken=([A-Za-z0-9_-]+)""")
         private val CONTENT_DISP_UTF8 =
             Regex("""filename\*\s*=\s*UTF-8''([^;\r\n]+)""", RegexOption.IGNORE_CASE)
         private val CONTENT_DISP_PLAIN =
@@ -646,6 +1131,42 @@ class LinkResolver(
         private val YTDLP_HOSTS = YOUTUBE_HOSTS + BILIBILI_HOSTS + FACEBOOK_HOSTS + INSTAGRAM_HOSTS + TIKTOK_HOSTS
 
         data class ParsedMegaLink(val fileId: String, val key: String)
+
+        sealed class ParsedMegaTarget {
+            data class File(val fileId: String, val key: String) : ParsedMegaTarget()
+            data class Folder(
+                val folderId: String,
+                val key: String,
+                val targetFileId: String? = null,
+                val targetSubFolderId: String? = null
+            ) : ParsedMegaTarget()
+        }
+
+        fun isMegaUrl(url: String): Boolean = parseMegaLink(url) != null
+
+        fun isGoFileUrl(url: String): Boolean = extractGoFileContentId(url) != null
+
+        fun isGoFileDirectDownloadUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url) ?: return false
+            if (host != "gofile.io" && !host.endsWith(".gofile.io")) return false
+            val path = url.substringAfter("://", url)
+                .substringAfter('/', "")
+                .substringBefore('?')
+                .substringBefore('#')
+                .lowercase()
+            return path.startsWith("download/") || path == "download"
+        }
+
+        internal fun extractGoFileAccountToken(headers: Map<String, String>): String? {
+            val cookieHeader = findHeaderIgnoreCase(headers, "Cookie") ?: return null
+            return GOFILE_ACCOUNT_TOKEN_COOKIE.find(cookieHeader)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.takeIf { it.isNotBlank() }
+        }
+
+        private fun findHeaderIgnoreCase(headers: Map<String, String>, name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
         internal fun extractNormalizedHost(url: String): String? {
             val trimmed = url.trim()
@@ -729,11 +1250,36 @@ class LinkResolver(
         }
 
         fun parseMegaUrl(url: String): ParsedMegaLink? {
+            return when (val target = parseMegaLink(url)) {
+                is ParsedMegaTarget.File -> ParsedMegaLink(target.fileId, target.key)
+                else -> null
+            }
+        }
+
+        fun parseMegaLink(url: String): ParsedMegaTarget? {
             MEGA_FILE_REGEX.find(url)?.let {
-                return ParsedMegaLink(it.groupValues[1], it.groupValues[2])
+                return ParsedMegaTarget.File(it.groupValues[1], it.groupValues[2])
             }
             MEGA_LEGACY_REGEX.find(url)?.let {
-                return ParsedMegaLink(it.groupValues[1], it.groupValues[2])
+                return ParsedMegaTarget.File(it.groupValues[1], it.groupValues[2])
+            }
+            MEGA_FOLDER_REGEX.find(url)?.let {
+                val subType = it.groupValues[3].lowercase()
+                val subId = it.groupValues[4].takeIf { s -> s.isNotBlank() }
+                return ParsedMegaTarget.Folder(
+                    folderId = it.groupValues[1],
+                    key = it.groupValues[2],
+                    targetFileId = if (subType == "file") subId else null,
+                    targetSubFolderId = if (subType == "folder") subId else null
+                )
+            }
+            MEGA_LEGACY_FOLDER_REGEX.find(url)?.let {
+                val subId = it.groupValues[3].takeIf { s -> s.isNotBlank() }
+                return ParsedMegaTarget.Folder(
+                    folderId = it.groupValues[1],
+                    key = it.groupValues[2],
+                    targetFileId = subId
+                )
             }
             return null
         }

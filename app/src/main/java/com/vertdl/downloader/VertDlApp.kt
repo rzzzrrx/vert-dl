@@ -15,6 +15,7 @@ import com.vertdl.downloader.engine.protocol.FtpDownloadEngine
 import com.vertdl.downloader.engine.protocol.HlsDashDownloader
 import com.vertdl.downloader.engine.protocol.YtDlpEngine
 import com.vertdl.downloader.engine.resolver.LinkResolver
+import com.vertdl.downloader.engine.resolver.WebViewGoFileTokenProvider
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
@@ -108,7 +109,11 @@ class VertDlApp : Application() {
             context = this,
             dao = db.downloadDao(),
             settingsRepository = settingsRepository,
-            linkResolver = LinkResolver(httpClient, ftpEngine = ftpEngine),
+            linkResolver = LinkResolver(
+                httpClient = httpClient,
+                ftpEngine = ftpEngine,
+                goFileTokenProvider = WebViewGoFileTokenProvider(this)
+            ),
             downloadEngine = segmentedEngine,
             ffmpegConverter = FfmpegAudioConverter(),
             hlsDashDownloader = hlsDashDownloader,
