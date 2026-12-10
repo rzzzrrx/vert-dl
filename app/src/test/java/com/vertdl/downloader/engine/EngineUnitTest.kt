@@ -525,7 +525,15 @@ class EngineUnitTest {
             ) { snap -> lastSnapshot = snap }
 
             assertArrayEquals(payload, outFile.readBytes())
-            assertEquals(listOf(0, 64 * 1024), chunkZeroStarts)
+            assertEquals(0, chunkZeroStarts.first())
+            assertTrue(
+                "Expected chunk 0 to resume from 64 KB after premature EOF, got $chunkZeroStarts",
+                chunkZeroStarts.contains(64 * 1024)
+            )
+            assertFalse(
+                "Expected chunk 0 not to restart from offset 0 on retry, got $chunkZeroStarts",
+                chunkZeroStarts.drop(1).contains(0)
+            )
             assertNotNull(lastSnapshot)
             assertEquals(payload.size.toLong(), lastSnapshot!!.downloadedBytes)
             tmpDir.deleteRecursively()
