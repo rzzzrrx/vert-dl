@@ -81,6 +81,7 @@ object BatchUrlParser {
             trimmed.startsWith("ftp://", ignoreCase = true) -> SourceType.FTP
             LinkResolver.isMegaUrl(trimmed) -> SourceType.MEGA
             LinkResolver.isGoFileUrl(trimmed) -> SourceType.GOFILE
+            LinkResolver.isPixeldrainUrl(trimmed) -> SourceType.PIXELDRAIN
             isBilibiliUrl(trimmed) || LinkResolver.isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH

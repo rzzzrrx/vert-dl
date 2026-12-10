@@ -3853,4 +3853,219 @@ class EngineUnitTest {
             BrowserSnifferHelper.mergeCookieStrings("foo=1", "accountToken=abc123; foo=ignored")
         )
     }
+
+    @Test
+    fun `pixeldrain URL parsing, metadata API resolution, headers, and 403 handling work`() = runTest {
+        assertTrue(LinkResolver.isPixeldrainUrl("https://pixeldrain.com/u/AbCd1234"))
+        assertTrue(LinkResolver.isPixeldrainUrl("https://pixeldrain.net/l/List9999#item=1"))
+        assertTrue(LinkResolver.isPixeldrainUrl("https://pixeldrain.dev/api/file/AbCd1234?download"))
+        assertTrue(LinkResolver.isPixeldrainDirectFileUrl("https://pixeldrain.com/api/file/AbCd1234?download"))
+        assertFalse(LinkResolver.isPixeldrainDirectFileUrl("https://pixeldrain.com/api/file/AbCd1234/info"))
+        assertEquals(SourceType.PIXELDRAIN, BatchUrlParser.detectSourceType("https://pixeldrain.com/u/AbCd1234"))
+        assertTrue(ClipboardLinkDetector.isLikelyDownloadLink("https://pixeldrain.com/u/AbCd1234"))
+        assertEquals(
+            "https://pixeldrain.com/u/AbCd1234",
+            LinkResolver.buildPixeldrainViewerUrl("https://pixeldrain.com/api/file/AbCd1234?download")
+        )
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/api/file/AbCd1234/info" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody(
+                            """
+                            {
+                              "success": true,
+                              "id": "AbCd1234",
+                              "name": "demo_archive.zip",
+                              "size": 1048576,
+                              "mime_type": "application/zip"
+                            }
+                            """.trimIndent()
+                        )
+                    "/api/list/List9999" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody(
+                            """
+                            {
+                              "success": true,
+                              "id": "List9999",
+                              "files": [
+                                {"id": "FileOne1", "name": "track01.mp3", "size": 500000, "mime_type": "audio/mpeg"},
+                                {"id": "FileTwo2", "name": "track02.mp3", "size": 600000, "mime_type": "audio/mpeg"}
+                              ]
+                            }
+                            """.trimIndent()
+                        )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val resolver = LinkResolver(
+                httpClient = BrowserHttpProfile.createBrowserOkHttpClient(),
+                cookieProvider = { "pd_auth_key=session_cookie_1" },
+                pixeldrainApiBaseUrlOverride = server.url("").toString().trimEnd('/')
+            )
+
+            // 1. Direct API link with recaptcha_response preserves query, strips ; wv UA, sets same-origin headers
+            val single = resolver.resolve(
+                url = "https://pixeldrain.com/api/file/AbCd1234?recaptcha_response=tok_abc",
+                customHeaders = mapOf(
+                    "User-Agent" to "Mozilla/5.0 (Linux; Android 15; Pixel 9; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/135.0.0.0 Mobile Safari/537.36",
+                    "Referer" to "https://duckduckgo.com/"
+                )
+            )
+            assertEquals(1, single.size)
+            val fileMedia = single[0]
+            assertEquals(SourceType.PIXELDRAIN, fileMedia.sourceType)
+            assertEquals("demo_archive.zip", fileMedia.fileName)
+            assertEquals(1048576L, fileMedia.totalBytes)
+            assertTrue(fileMedia.supportsRange)
+            assertTrue(fileMedia.directUrl.endsWith("/api/file/AbCd1234?download&recaptcha_response=tok_abc"))
+            assertEquals("https://pixeldrain.com/u/AbCd1234", fileMedia.headers["Referer"])
+            assertEquals("same-origin", fileMedia.headers["Sec-Fetch-Site"])
+            assertEquals("navigate", fileMedia.headers["Sec-Fetch-Mode"])
+            assertEquals("document", fileMedia.headers["Sec-Fetch-Dest"])
+            assertEquals("pd_auth_key=session_cookie_1", fileMedia.headers["Cookie"])
+            assertFalse(fileMedia.headers["User-Agent"].orEmpty().contains("; wv"))
+            assertFalse(fileMedia.headers["User-Agent"].orEmpty().contains("Version/4.0"))
+
+            val infoReq = server.takeRequest()
+            assertEquals("/api/file/AbCd1234/info", infoReq.path)
+            assertEquals("same-origin", infoReq.getHeader("Sec-Fetch-Site"))
+            assertTrue(infoReq.getHeader("Sec-CH-UA").orEmpty().contains("v=\"135\""))
+
+            // 2. List URL with #item=1 selects second item cleanly
+            val listItem = resolver.resolve("https://pixeldrain.net/l/List9999#item=1")
+            assertEquals(1, listItem.size)
+            assertEquals("track02.mp3", listItem[0].fileName)
+            assertEquals(600000L, listItem[0].totalBytes)
+            assertTrue(listItem[0].directUrl.endsWith("/api/file/FileTwo2?download"))
+
+            // 3. List URL without #item resolves all files in the list
+            val fullList = resolver.resolve("https://pixeldrain.net/l/List9999")
+            assertEquals(2, fullList.size)
+            assertEquals("track01.mp3", fullList[0].fileName)
+            assertEquals("track02.mp3", fullList[1].fileName)
+        } finally {
+            server.shutdown()
+        }
+
+        // Single-connection host detection & Pixeldrain 403 JSON error classification
+        assertTrue(HostProfileTracker.isKnownSingleConnectionHost("pixeldrain.com"))
+        assertTrue(HostProfileTracker.isKnownSingleConnectionHost("pixeldrain.net"))
+        assertFalse(HostProfileTracker.isKnownSingleConnectionHost("example.com"))
+
+        val (maxConnCode, _) = SegmentedDownloadEngine.parseApiErrorDetails(
+            403,
+            """{"success":false,"value":"max_concurrent_downloads","message":"Too many connections"}"""
+        )
+        assertEquals("max_concurrent_downloads", maxConnCode)
+        val maxConnEx = ChunkHttpException(403, null, "HTTP 403 (max_concurrent_downloads)", errorCode = maxConnCode)
+        assertTrue(maxConnEx.isThrottled)
+        assertTrue(maxConnEx.isRetryable)
+
+        val captchaEx = ChunkHttpException(
+            403,
+            null,
+            "HTTP 403 (file_rate_limited_captcha_required): Captcha required",
+            errorCode = "file_rate_limited_captcha_required"
+        )
+        assertFalse(captchaEx.isRetryable)
+        val formattedCaptcha = com.vertdl.downloader.engine.DownloadErrorFormatter.format(captchaEx)
+        assertTrue(formattedCaptcha.title.contains("Captcha required", ignoreCase = true))
+        assertTrue(formattedCaptcha.nextStep.contains("Browser", ignoreCase = true))
+    }
+
+    @Test
+    fun `browser helper defaults to DuckDuckGo homepage, encodes searches, sanitizes WebView UA, and sniffs Pixeldrain`() {
+        assertEquals("https://duckduckgo.com/", BrowserSnifferHelper.DEFAULT_HOMEPAGE)
+        assertEquals("https://duckduckgo.com/", BrowserSnifferHelper.buildNavigationUrl("   "))
+        assertEquals("https://pixeldrain.com/u/AbCd1234", BrowserSnifferHelper.buildNavigationUrl("pixeldrain.com/u/AbCd1234"))
+        assertEquals(
+            "https://duckduckgo.com/?q=pixeldrain+test+file",
+            BrowserSnifferHelper.buildNavigationUrl("pixeldrain test file")
+        )
+
+        val sanitized = BrowserSnifferHelper.sanitizeWebViewUserAgent(
+            "Mozilla/5.0 (Linux; Android 15; Pixel 9; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/134.0.0.0 Mobile Safari/537.36"
+        )
+        assertFalse(sanitized.contains("; wv"))
+        assertFalse(sanitized.contains("Version/4.0"))
+        assertTrue(sanitized.contains("Chrome/134.0.0.0"))
+
+        assertTrue(BrowserSnifferHelper.isGrabbablePageUrl("https://pixeldrain.com/u/AbCd1234"))
+        assertEquals("Grab Pixeldrain", BrowserSnifferHelper.grabButtonLabel("https://pixeldrain.com/u/AbCd1234"))
+        assertTrue(BrowserSnifferHelper.isSniffableMediaUrl("https://pixeldrain.com/api/file/AbCd1234?download"))
+        assertEquals(
+            "https://pixeldrain.com/u/AbCd1234",
+            BrowserSnifferHelper.resolveDownloadListenerTarget(
+                downloadUrl = "blob:https://pixeldrain.com/1234",
+                currentPageUrl = "https://pixeldrain.com/u/AbCd1234"
+            )
+        )
+        val pdSniffed = BrowserSnifferHelper.buildSniffedLinkForPage(
+            url = "https://pixeldrain.com/u/AbCd1234",
+            pageTitle = "movie_1080p.mkv ~ pixeldrain",
+            headers = mapOf("Referer" to "https://pixeldrain.com/u/AbCd1234")
+        )
+        assertNotNull(pdSniffed)
+        assertEquals("movie_1080p.mkv", pdSniffed?.fileName)
+        assertEquals("video/x-matroska", pdSniffed?.mimeType)
+    }
+
+    @Test
+    fun `deleteOriginalMedia deletes external SAF documents and parses media document IDs`() {
+        assertEquals("video" to 12345L, MediaStoreHelper.parseMediaDocumentId("video:12345"))
+        assertEquals("audio" to 987L, MediaStoreHelper.parseMediaDocumentId("audio:987"))
+        assertNull(MediaStoreHelper.parseMediaDocumentId("invalid_no_colon"))
+        assertNull(MediaStoreHelper.parseMediaDocumentId("video:notanumber"))
+
+        mockkStatic(DocumentsContract::class)
+        val tmpDir = Files.createTempDirectory("vertdl_del_orig").toFile()
+        try {
+            val contentResolver = mockk<ContentResolver>(relaxed = true)
+            val context = mockk<android.content.Context>(relaxed = true)
+            every { context.contentResolver } returns contentResolver
+            every { context.filesDir } returns File(tmpDir, "files").apply { mkdirs() }
+            every { context.cacheDir } returns File(tmpDir, "cache").apply { mkdirs() }
+            every { context.getExternalFilesDir(any()) } returns null
+
+            // 1. External SAF URI (e.g. file picked from another folder outside vert-dl) is deleted via DocumentsContract
+            val externalSafUri = mockk<Uri>(relaxed = true)
+            every { externalSafUri.scheme } returns "content"
+            every { externalSafUri.authority } returns "com.android.externalstorage.documents"
+            every { DocumentsContract.isDocumentUri(context, externalSafUri) } returns true
+            every { DocumentsContract.deleteDocument(contentResolver, externalSafUri) } returns true
+
+            val safResult = MediaStoreHelper.deleteOriginalMedia(
+                context = context,
+                sourceFile = null,
+                sourceUri = externalSafUri
+            )
+            assertEquals(MediaStoreHelper.DeleteMediaResult.Deleted, safResult)
+            verify(exactly = 1) { DocumentsContract.deleteDocument(contentResolver, externalSafUri) }
+
+            // 2. Direct writable file outside app cache/files is deleted directly
+            val externalOtherDir = File(tmpDir, "OtherFolder").apply { mkdirs() }
+            val otherVideo = File(externalOtherDir, "clip.mp4").apply { writeText("video") }
+            val directResult = MediaStoreHelper.deleteOriginalMedia(
+                context = context,
+                sourceFile = otherVideo,
+                sourceUri = null
+            )
+            assertEquals(MediaStoreHelper.DeleteMediaResult.Deleted, directResult)
+            assertFalse(otherVideo.exists())
+        } finally {
+            unmockkStatic(DocumentsContract::class)
+            tmpDir.deleteRecursively()
+        }
+    }
 }

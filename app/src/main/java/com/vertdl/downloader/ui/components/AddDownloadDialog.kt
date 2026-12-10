@@ -212,7 +212,7 @@ fun AddDownloadDialog(
                         onValueChange = { rawInput ->
                             onUrlChange(BatchUrlParser.extractShareUrlOrKeep(rawInput))
                         },
-                        label = { Text("URL (YT/Shorts, TikTok, IG, FB, Bilibili, Mega, Direct)") },
+                        label = { Text("URL (YT/Shorts, TikTok, IG, FB, Pixeldrain, GoFile, Mega, Direct)") },
                         singleLine = false,
                         maxLines = 3,
                         modifier = Modifier.fillMaxWidth()

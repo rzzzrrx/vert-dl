@@ -2,8 +2,13 @@ package com.vertdl.downloader.engine.browser
 
 import com.vertdl.downloader.engine.resolver.LinkResolver
 import com.vertdl.downloader.ui.SniffedLink
+import java.net.URLEncoder
 
 object BrowserSnifferHelper {
+
+    const val DEFAULT_HOMEPAGE = "https://duckduckgo.com/"
+    const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val SNIFF_EXTENSIONS = setOf(
         "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v",
@@ -34,6 +39,29 @@ object BrowserSnifferHelper {
             RegexOption.IGNORE_CASE
         )
 
+    fun buildNavigationUrl(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return DEFAULT_HOMEPAGE
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return trimmed
+        }
+        val looksLikeHost = trimmed.contains('.') &&
+            !trimmed.any { it.isWhitespace() } &&
+            !trimmed.startsWith('.') &&
+            !trimmed.endsWith('.')
+        if (looksLikeHost) {
+            return "https://$trimmed"
+        }
+        val encoded = runCatching { URLEncoder.encode(trimmed, "UTF-8") }
+            .getOrElse { trimmed.replace(" ", "+") }
+        return "https://duckduckgo.com/?q=$encoded"
+    }
+
+    fun sanitizeWebViewUserAgent(rawUa: String?): String =
+        LinkResolver.sanitizeWebViewUserAgent(rawUa)
+
     fun isSniffableMediaUrl(url: String): Boolean {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return false
@@ -43,6 +71,7 @@ object BrowserSnifferHelper {
             return false
         }
         if (LinkResolver.isGoFileDirectDownloadUrl(trimmed)) return true
+        if (LinkResolver.isPixeldrainDirectFileUrl(trimmed)) return true
         val clean = trimmed.substringBefore('?').substringBefore('#').lowercase()
         val lastSegment = clean.substringAfterLast('/', "")
         val ext = lastSegment.substringAfterLast('.', "")
@@ -54,12 +83,14 @@ object BrowserSnifferHelper {
         if (trimmed.isBlank()) return false
         return LinkResolver.isGoFileUrl(trimmed) ||
             LinkResolver.isMegaUrl(trimmed) ||
+            LinkResolver.isPixeldrainUrl(trimmed) ||
             LinkResolver.isYtDlpUrl(trimmed)
     }
 
     fun grabButtonLabel(url: String): String = when {
         LinkResolver.isGoFileUrl(url) -> "Grab GoFile"
         LinkResolver.isMegaUrl(url) -> "Grab Mega"
+        LinkResolver.isPixeldrainUrl(url) -> "Grab Pixeldrain"
         else -> LinkResolver.detectVideoPlatformLabel(url)?.let { "Grab $it" } ?: "Grab Current Page"
     }
 
@@ -97,6 +128,7 @@ object BrowserSnifferHelper {
             return when {
                 LinkResolver.isMegaUrl(page) -> page
                 LinkResolver.isGoFileUrl(page) -> page
+                LinkResolver.isPixeldrainUrl(page) -> page
                 else -> null
             }
         }
@@ -138,6 +170,22 @@ object BrowserSnifferHelper {
                         "Mega Folder (${megaTarget.folderId})"
                     }
                 }
+            }
+            val displayName = cleanTitle ?: fallbackName
+            return SniffedLink(
+                url = trimmed,
+                fileName = displayName,
+                mimeType = LinkResolver.guessMimeFromFileName(displayName),
+                headers = headers
+            )
+        }
+        val pixeldrainTarget = LinkResolver.parsePixeldrainLink(trimmed)
+        if (pixeldrainTarget != null) {
+            val cleanTitle = cleanPixeldrainTitle(pageTitle)
+            val fallbackName = when (pixeldrainTarget) {
+                is LinkResolver.Companion.ParsedPixeldrainTarget.File -> "Pixeldrain (${pixeldrainTarget.fileId})"
+                is LinkResolver.Companion.ParsedPixeldrainTarget.FileList -> "Pixeldrain List (${pixeldrainTarget.listId})"
+                is LinkResolver.Companion.ParsedPixeldrainTarget.Filesystem -> "Pixeldrain (${pixeldrainTarget.fsId})"
             }
             val displayName = cleanTitle ?: fallbackName
             return SniffedLink(
@@ -203,6 +251,20 @@ object BrowserSnifferHelper {
         return cleaned
     }
 
+    private fun cleanPixeldrainTitle(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim()
+            .replace(Regex("""\s*[~—|-]\s*pixeldrain.*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (cleaned.isBlank() ||
+            cleaned.equals("pixeldrain", ignoreCase = true) ||
+            cleaned.startsWith("Cloud storage", ignoreCase = true)
+        ) {
+            return null
+        }
+        return cleaned
+    }
+
     /**
      * Injected into WebView pages to track SPA route/hash/title changes (essential for Mega `#key`
      * URLs and GoFile SPA navigation) and discover direct GoFile/Mega/media links in the DOM.
@@ -228,7 +290,8 @@ object BrowserSnifferHelper {
                         var interesting =
                             /gofile\.io\/(?:d\/|download)/i.test(href) ||
                             /mega(?:\.co)?\.nz\/(?:file|folder|embed)\/[^#]+#[^\s]+/i.test(href) ||
-                            /mega(?:\.co)?\.nz\/#F?![^!]+![^\s]+/i.test(href);
+                            /mega(?:\.co)?\.nz\/#F?![^!]+![^\s]+/i.test(href) ||
+                            /pixeldrain\.(?:com|net|dev|eu)\/(?:u|l|d|api\/file)\/[A-Za-z0-9_-]+/i.test(href);
                         if (interesting) {
                             count++;
                             bridge.onDiscoveredUrl(href, String(label || '').trim());

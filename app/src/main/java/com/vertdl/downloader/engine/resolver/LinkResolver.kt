@@ -58,7 +58,9 @@ class LinkResolver(
     private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine(),
     private val goFileTokenProvider: GoFileWebsiteTokenProvider = FallbackGoFileWebsiteTokenProvider(),
     private val goFileApiBaseUrl: String = "https://api.gofile.io",
-    private val megaApiUrl: String = "https://g.api.mega.nz/cs"
+    private val megaApiUrl: String = "https://g.api.mega.nz/cs",
+    private val cookieProvider: (String) -> String? = { null },
+    private val pixeldrainApiBaseUrlOverride: String? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -76,6 +78,7 @@ class LinkResolver(
         when (detectSourceType(trimmed)) {
             SourceType.MEGA -> resolveMega(trimmed, userAgent, activeClient)
             SourceType.GOFILE -> resolveGoFile(trimmed, password, customHeaders, userAgent, activeClient)
+            SourceType.PIXELDRAIN -> resolvePixeldrain(trimmed, customHeaders, userAgent, activeClient)
             SourceType.FTP -> listOf(resolveFtp(trimmed, proxyConfig))
             SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent, activeClient))
             SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent, activeClient))
@@ -91,6 +94,7 @@ class LinkResolver(
             trimmed.startsWith("ftp://", ignoreCase = true) -> SourceType.FTP
             Companion.isMegaUrl(trimmed) -> SourceType.MEGA
             Companion.isGoFileUrl(trimmed) -> SourceType.GOFILE
+            Companion.isPixeldrainUrl(trimmed) -> SourceType.PIXELDRAIN
             isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH
@@ -935,6 +939,336 @@ class LinkResolver(
     }
 
     /**
+     * Resolves Pixeldrain file (`/u/{id}`, `/api/file/{id}`), list (`/l/{id}[#item=N]`), and
+     * filesystem (`/d/{id}[/path]`) links via the metadata API with clean same-origin headers
+     * so Pixeldrain does not reject downloads with HTTP 403 `hotlink_detected` or `embed_not_allowed`.
+     */
+    internal fun resolvePixeldrain(
+        url: String,
+        customHeaders: Map<String, String> = emptyMap(),
+        userAgent: String = AppSettings.DEFAULT_USER_AGENT,
+        activeClient: OkHttpClient = httpClient
+    ): List<ResolvedMedia> {
+        val target = parsePixeldrainLink(url)
+            ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Pixeldrain",
+                "Unsupported Pixeldrain URL format"
+            )
+
+        val effectiveUa = sanitizeWebViewUserAgent(
+            findHeaderIgnoreCase(customHeaders, "User-Agent")?.takeIf { it.isNotBlank() } ?: userAgent
+        )
+        val mergedCookies = mergeCookieHeaderValues(
+            findHeaderIgnoreCase(customHeaders, "Cookie"),
+            cookieProvider(url),
+            cookieProvider("https://${target.host}/"),
+            when (target) {
+                is ParsedPixeldrainTarget.File -> cookieProvider("https://${target.host}/u/${target.fileId}")
+                is ParsedPixeldrainTarget.FileList -> cookieProvider("https://${target.host}/l/${target.listId}")
+                is ParsedPixeldrainTarget.Filesystem -> cookieProvider("https://${target.host}/d/${target.fsId}")
+            }
+        )
+        val apiOrigin = pixeldrainApiBaseUrlOverride?.trimEnd('/') ?: "https://${target.host}"
+
+        return when (target) {
+            is ParsedPixeldrainTarget.File -> listOf(
+                resolvePixeldrainFile(
+                    originalUrl = url,
+                    target = target,
+                    apiOrigin = apiOrigin,
+                    userAgent = effectiveUa,
+                    cookie = mergedCookies,
+                    activeClient = activeClient
+                )
+            )
+            is ParsedPixeldrainTarget.FileList -> resolvePixeldrainList(
+                originalUrl = url,
+                target = target,
+                apiOrigin = apiOrigin,
+                userAgent = effectiveUa,
+                cookie = mergedCookies,
+                activeClient = activeClient
+            )
+            is ParsedPixeldrainTarget.Filesystem -> listOf(
+                resolvePixeldrainFilesystem(
+                    originalUrl = url,
+                    target = target,
+                    apiOrigin = apiOrigin,
+                    userAgent = effectiveUa,
+                    cookie = mergedCookies,
+                    activeClient = activeClient
+                )
+            )
+        }
+    }
+
+    private fun resolvePixeldrainFile(
+        originalUrl: String,
+        target: ParsedPixeldrainTarget.File,
+        apiOrigin: String,
+        userAgent: String,
+        cookie: String?,
+        activeClient: OkHttpClient
+    ): ResolvedMedia {
+        val infoUrl = "$apiOrigin/api/file/${target.fileId}/info"
+        val infoHeaders = buildPixeldrainHeaders(
+            host = target.host,
+            refererPath = "/u/${target.fileId}",
+            userAgent = userAgent,
+            cookie = cookie,
+            isApiMetadata = true
+        )
+        val req = Request.Builder()
+            .url(infoUrl)
+            .apply { infoHeaders.forEach { (k, v) -> header(k, v) } }
+            .get()
+            .build()
+
+        val bodyText = activeClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.code == 404) {
+                throw LinkResolutionException(
+                    FailureCategory.FILE_NOT_FOUND,
+                    "Pixeldrain",
+                    parsePixeldrainErrorMessage(body) ?: "Pixeldrain file not found (HTTP 404)"
+                )
+            }
+            if (resp.code == 429) {
+                throw LinkResolutionException(
+                    FailureCategory.RATE_LIMITED,
+                    "Pixeldrain",
+                    parsePixeldrainErrorMessage(body) ?: "Pixeldrain rate-limited (HTTP 429)"
+                )
+            }
+            if (!resp.isSuccessful) {
+                val parsedErr = parsePixeldrainErrorMessage(body)
+                throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "Pixeldrain",
+                    parsedErr ?: "Pixeldrain info API returned HTTP ${resp.code}"
+                )
+            }
+            body
+        }
+
+        val obj = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
+            ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Pixeldrain",
+                "Unexpected Pixeldrain file info response"
+            )
+        if (obj["success"]?.jsonPrimitive?.booleanOrNull == false) {
+            val errCode = obj["value"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val errMsg = obj["message"]?.jsonPrimitive?.contentOrNull ?: errCode.ifBlank { "Pixeldrain API error" }
+            val cat = when (errCode) {
+                "not_found" -> FailureCategory.FILE_NOT_FOUND
+                else -> FailureCategory.RESOLVER_FAILED
+            }
+            throw LinkResolutionException(cat, "Pixeldrain", errMsg)
+        }
+
+        val name = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: "pixeldrain_${target.fileId}.bin"
+        val size = obj["size"]?.jsonPrimitive?.longOrNull ?: -1L
+        val mime = obj["mime_type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: guessMimeFromFileName(name)
+        val directUrl = buildPixeldrainFileDownloadUrl(apiOrigin, target.fileId, target.rawQuery)
+        val downloadHeaders = buildPixeldrainHeaders(
+            host = target.host,
+            refererPath = "/u/${target.fileId}",
+            userAgent = userAgent,
+            cookie = cookie,
+            isApiMetadata = false
+        )
+
+        return ResolvedMedia(
+            originalUrl = originalUrl,
+            directUrl = directUrl,
+            fileName = sanitizeFileName(name),
+            totalBytes = size,
+            supportsRange = size > 0L,
+            mimeType = mime,
+            headers = downloadHeaders,
+            sourceType = SourceType.PIXELDRAIN
+        )
+    }
+
+    private fun resolvePixeldrainList(
+        originalUrl: String,
+        target: ParsedPixeldrainTarget.FileList,
+        apiOrigin: String,
+        userAgent: String,
+        cookie: String?,
+        activeClient: OkHttpClient
+    ): List<ResolvedMedia> {
+        val listUrl = "$apiOrigin/api/list/${target.listId}"
+        val infoHeaders = buildPixeldrainHeaders(
+            host = target.host,
+            refererPath = "/l/${target.listId}",
+            userAgent = userAgent,
+            cookie = cookie,
+            isApiMetadata = true
+        )
+        val req = Request.Builder()
+            .url(listUrl)
+            .apply { infoHeaders.forEach { (k, v) -> header(k, v) } }
+            .get()
+            .build()
+
+        val bodyText = activeClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.code == 404) {
+                throw LinkResolutionException(
+                    FailureCategory.FILE_NOT_FOUND,
+                    "Pixeldrain",
+                    parsePixeldrainErrorMessage(body) ?: "Pixeldrain list not found (HTTP 404)"
+                )
+            }
+            if (resp.code == 429) {
+                throw LinkResolutionException(
+                    FailureCategory.RATE_LIMITED,
+                    "Pixeldrain",
+                    parsePixeldrainErrorMessage(body) ?: "Pixeldrain rate-limited (HTTP 429)"
+                )
+            }
+            if (!resp.isSuccessful) {
+                throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "Pixeldrain",
+                    parsePixeldrainErrorMessage(body) ?: "Pixeldrain list API returned HTTP ${resp.code}"
+                )
+            }
+            body
+        }
+
+        val root = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
+            ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Pixeldrain",
+                "Unexpected Pixeldrain list response"
+            )
+        if (root["success"]?.jsonPrimitive?.booleanOrNull == false) {
+            val errCode = root["value"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val errMsg = root["message"]?.jsonPrimitive?.contentOrNull ?: "Pixeldrain list error"
+            val cat = if (errCode == "not_found") FailureCategory.FILE_NOT_FOUND else FailureCategory.RESOLVER_FAILED
+            throw LinkResolutionException(cat, "Pixeldrain", errMsg)
+        }
+
+        val allFiles = root["files"]?.jsonArray?.mapNotNull { it as? JsonObject }.orEmpty()
+        val selectedFiles = if (target.itemIndex != null && target.itemIndex in allFiles.indices) {
+            listOf(allFiles[target.itemIndex])
+        } else {
+            allFiles.take(MAX_PIXELDRAIN_LIST_FILES)
+        }
+        if (selectedFiles.isEmpty()) {
+            throw LinkResolutionException(
+                FailureCategory.FILE_NOT_FOUND,
+                "Pixeldrain",
+                "No downloadable files found in Pixeldrain list"
+            )
+        }
+
+        return selectedFiles.mapNotNull { fileObj ->
+            val fileId = fileObj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val name = fileObj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: "pixeldrain_${fileId}.bin"
+            val size = fileObj["size"]?.jsonPrimitive?.longOrNull ?: -1L
+            val mime = fileObj["mime_type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: guessMimeFromFileName(name)
+            val downloadHeaders = buildPixeldrainHeaders(
+                host = target.host,
+                refererPath = "/l/${target.listId}",
+                userAgent = userAgent,
+                cookie = cookie,
+                isApiMetadata = false
+            )
+            ResolvedMedia(
+                originalUrl = if (selectedFiles.size == 1) originalUrl else "https://${target.host}/u/$fileId",
+                directUrl = buildPixeldrainFileDownloadUrl(apiOrigin, fileId, null),
+                fileName = sanitizeFileName(name),
+                totalBytes = size,
+                supportsRange = size > 0L,
+                mimeType = mime,
+                headers = downloadHeaders,
+                sourceType = SourceType.PIXELDRAIN
+            )
+        }.ifEmpty {
+            throw LinkResolutionException(
+                FailureCategory.FILE_NOT_FOUND,
+                "Pixeldrain",
+                "No downloadable files found in Pixeldrain list"
+            )
+        }
+    }
+
+    private fun resolvePixeldrainFilesystem(
+        originalUrl: String,
+        target: ParsedPixeldrainTarget.Filesystem,
+        apiOrigin: String,
+        userAgent: String,
+        cookie: String?,
+        activeClient: OkHttpClient
+    ): ResolvedMedia {
+        val normalizedSubPath = target.subPath?.trimStart('/')?.takeIf { it.isNotBlank() }
+        val apiPath = if (normalizedSubPath != null) {
+            "/api/filesystem/${target.fsId}/$normalizedSubPath"
+        } else {
+            "/api/filesystem/${target.fsId}"
+        }
+        val directUrl = "$apiOrigin$apiPath?attach"
+        val downloadHeaders = buildPixeldrainHeaders(
+            host = target.host,
+            refererPath = if (normalizedSubPath != null) "/d/${target.fsId}/$normalizedSubPath" else "/d/${target.fsId}",
+            userAgent = userAgent,
+            cookie = cookie,
+            isApiMetadata = false
+        )
+        val probed = resolveDirect(
+            url = directUrl,
+            customHeaders = downloadHeaders,
+            userAgent = userAgent,
+            activeClient = activeClient
+        )
+        return probed.copy(
+            originalUrl = originalUrl,
+            headers = downloadHeaders,
+            sourceType = SourceType.PIXELDRAIN
+        )
+    }
+
+    private fun parsePixeldrainErrorMessage(bodyText: String): String? {
+        val obj = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull() ?: return null
+        val code = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val msg = obj["message"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        return when {
+            code.isNotEmpty() && msg.isNotEmpty() -> "$msg ($code)"
+            msg.isNotEmpty() -> msg
+            code.isNotEmpty() -> code
+            else -> null
+        }
+    }
+
+    private fun buildPixeldrainFileDownloadUrl(
+        apiOrigin: String,
+        fileId: String,
+        rawQuery: String?
+    ): String {
+        val query = rawQuery?.trim()?.trimStart('?').orEmpty()
+        if (query.isEmpty()) {
+            return "$apiOrigin/api/file/$fileId?download"
+        }
+        val hasDownloadParam = query.split('&').any { part ->
+            part.equals("download", ignoreCase = true) || part.startsWith("download=", ignoreCase = true)
+        }
+        return if (hasDownloadParam) {
+            "$apiOrigin/api/file/$fileId?$query"
+        } else {
+            "$apiOrigin/api/file/$fileId?download&$query"
+        }
+    }
+
+    /**
      * Probes a direct HTTP/HTTPS URL via HEAD (with fallback to `Range: bytes=0-0` GET)
      * to determine filename, Content-Length, and byte-range support.
      */
@@ -945,8 +1279,16 @@ class LinkResolver(
         activeClient: OkHttpClient = httpClient
     ): ResolvedMedia {
         val baseHeaders = buildMap {
-            put("User-Agent", userAgent)
+            put("User-Agent", sanitizeWebViewUserAgent(userAgent))
             putAll(customHeaders)
+            val targetHost = extractNormalizedHost(url)
+            if (targetHost != null && isPixeldrainHost(targetHost)) {
+                put("Referer", "https://$targetHost/")
+                put("Sec-Fetch-Site", "same-origin")
+                put("Sec-Fetch-Mode", "navigate")
+                put("Sec-Fetch-Dest", "document")
+                put("Sec-Fetch-User", "?1")
+            }
         }
 
         // Try HEAD first
@@ -1064,6 +1406,26 @@ class LinkResolver(
         private const val MAX_GOFILE_FOLDER_DEPTH = 3
         private const val MAX_GOFILE_FILES = 200
         private const val MAX_MEGA_FOLDER_FILES = 200
+        private const val MAX_PIXELDRAIN_LIST_FILES = 200
+
+        private val PIXELDRAIN_DOMAINS = setOf(
+            "pixeldrain.com",
+            "pixeldrain.net",
+            "pixeldrain.dev",
+            "pixeldrain.eu"
+        )
+        private val PIXELDRAIN_FILE_PAGE_REGEX =
+            Regex("""^/u/([A-Za-z0-9_-]+)/?$""", RegexOption.IGNORE_CASE)
+        private val PIXELDRAIN_API_FILE_REGEX =
+            Regex("""^/api/file/([A-Za-z0-9_-]+)/?$""", RegexOption.IGNORE_CASE)
+        private val PIXELDRAIN_LIST_PAGE_REGEX =
+            Regex("""^/l/([A-Za-z0-9_-]+)/?$""", RegexOption.IGNORE_CASE)
+        private val PIXELDRAIN_FILESYSTEM_REGEX =
+            Regex("""^/(?:d|api/filesystem)/([A-Za-z0-9_-]+)(?:/(.*))?$""", RegexOption.IGNORE_CASE)
+        private val PIXELDRAIN_ITEM_FRAGMENT_REGEX =
+            Regex("""(?:^|[&#])item=(\d+)""", RegexOption.IGNORE_CASE)
+        private val WEBVIEW_WV_TOKEN_REGEX = Regex(""";\s*wv\b""", RegexOption.IGNORE_CASE)
+        private val WEBVIEW_VERSION_TOKEN_REGEX = Regex("""\bVersion/\d+(?:\.\d+)?\s+""", RegexOption.IGNORE_CASE)
 
         private val GOFILE_AUTH_RETRY_STATUSES = setOf(
             "error-notPremium",
@@ -1132,6 +1494,28 @@ class LinkResolver(
 
         data class ParsedMegaLink(val fileId: String, val key: String)
 
+        sealed class ParsedPixeldrainTarget {
+            abstract val host: String
+
+            data class File(
+                override val host: String,
+                val fileId: String,
+                val rawQuery: String? = null
+            ) : ParsedPixeldrainTarget()
+
+            data class FileList(
+                override val host: String,
+                val listId: String,
+                val itemIndex: Int? = null
+            ) : ParsedPixeldrainTarget()
+
+            data class Filesystem(
+                override val host: String,
+                val fsId: String,
+                val subPath: String? = null
+            ) : ParsedPixeldrainTarget()
+        }
+
         sealed class ParsedMegaTarget {
             data class File(val fileId: String, val key: String) : ParsedMegaTarget()
             data class Folder(
@@ -1145,6 +1529,142 @@ class LinkResolver(
         fun isMegaUrl(url: String): Boolean = parseMegaLink(url) != null
 
         fun isGoFileUrl(url: String): Boolean = extractGoFileContentId(url) != null
+
+        fun isPixeldrainHost(host: String?): Boolean {
+            val normalized = host?.trim()?.lowercase()?.removePrefix("www.") ?: return false
+            return PIXELDRAIN_DOMAINS.any { domain -> normalized == domain || normalized.endsWith(".$domain") }
+        }
+
+        fun isPixeldrainUrl(url: String): Boolean = parsePixeldrainLink(url) != null
+
+        fun isPixeldrainDirectFileUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (trimmed.isBlank()) return false
+            val host = extractNormalizedHost(trimmed) ?: return false
+            if (!isPixeldrainHost(host)) return false
+            val path = trimmed.substringAfter("://", trimmed)
+                .substringAfter('/', "")
+                .substringBefore('?')
+                .substringBefore('#')
+                .let { "/$it" }
+            return PIXELDRAIN_API_FILE_REGEX.matches(path)
+        }
+
+        fun buildPixeldrainViewerUrl(url: String): String? {
+            return when (val target = parsePixeldrainLink(url)) {
+                is ParsedPixeldrainTarget.File -> "https://${target.host}/u/${target.fileId}"
+                is ParsedPixeldrainTarget.FileList -> "https://${target.host}/l/${target.listId}"
+                is ParsedPixeldrainTarget.Filesystem -> {
+                    val sub = target.subPath?.trimStart('/')?.takeIf { it.isNotBlank() }
+                    if (sub != null) "https://${target.host}/d/${target.fsId}/$sub" else "https://${target.host}/d/${target.fsId}"
+                }
+                null -> null
+            }
+        }
+
+        fun parsePixeldrainLink(url: String): ParsedPixeldrainTarget? {
+            val trimmed = url.trim()
+            if (trimmed.isBlank()) return null
+            val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+            val host = extractNormalizedHost(candidate) ?: return null
+            if (!isPixeldrainHost(host)) return null
+
+            val afterHost = candidate.substringAfter("://", "")
+                .substringAfter('/', "")
+            val rawFragment = afterHost.substringAfter('#', "").takeIf { afterHost.contains('#') }
+            val beforeFragment = afterHost.substringBefore('#')
+            val rawQuery = beforeFragment.substringAfter('?', "").takeIf { beforeFragment.contains('?') }
+            val path = "/${beforeFragment.substringBefore('?')}"
+
+            PIXELDRAIN_FILE_PAGE_REGEX.matchEntire(path)?.let { match ->
+                return ParsedPixeldrainTarget.File(host = host, fileId = match.groupValues[1])
+            }
+            PIXELDRAIN_API_FILE_REGEX.matchEntire(path)?.let { match ->
+                return ParsedPixeldrainTarget.File(
+                    host = host,
+                    fileId = match.groupValues[1],
+                    rawQuery = rawQuery
+                )
+            }
+            PIXELDRAIN_LIST_PAGE_REGEX.matchEntire(path)?.let { match ->
+                val itemIdx = rawFragment?.let { frag ->
+                    PIXELDRAIN_ITEM_FRAGMENT_REGEX.find(frag)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                }
+                return ParsedPixeldrainTarget.FileList(
+                    host = host,
+                    listId = match.groupValues[1],
+                    itemIndex = itemIdx
+                )
+            }
+            PIXELDRAIN_FILESYSTEM_REGEX.matchEntire(path)?.let { match ->
+                val sub = match.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() }
+                return ParsedPixeldrainTarget.Filesystem(
+                    host = host,
+                    fsId = match.groupValues[1],
+                    subPath = sub
+                )
+            }
+            return null
+        }
+
+        fun buildPixeldrainHeaders(
+            host: String,
+            refererPath: String,
+            userAgent: String,
+            cookie: String? = null,
+            isApiMetadata: Boolean = false
+        ): Map<String, String> = buildMap {
+            val normalizedHost = host.trim().lowercase().removePrefix("www.").ifBlank { "pixeldrain.com" }
+            val normalizedRefererPath = if (refererPath.startsWith("/")) refererPath else "/$refererPath"
+            put("User-Agent", sanitizeWebViewUserAgent(userAgent))
+            put("Referer", "https://$normalizedHost$normalizedRefererPath")
+            put("Sec-Fetch-Site", "same-origin")
+            if (isApiMetadata) {
+                put("Accept", "application/json, text/plain, */*")
+                put("Sec-Fetch-Mode", "cors")
+                put("Sec-Fetch-Dest", "empty")
+            } else {
+                put("Accept", "*/*")
+                put("Sec-Fetch-Mode", "navigate")
+                put("Sec-Fetch-Dest", "document")
+                put("Sec-Fetch-User", "?1")
+            }
+            if (!cookie.isNullOrBlank()) {
+                put("Cookie", cookie)
+            }
+        }
+
+        fun sanitizeWebViewUserAgent(rawUa: String?): String {
+            val trimmed = rawUa?.trim().orEmpty()
+            if (trimmed.isBlank()) return AppSettings.DEFAULT_USER_AGENT
+            return trimmed
+                .replace(WEBVIEW_WV_TOKEN_REGEX, "")
+                .replace(WEBVIEW_VERSION_TOKEN_REGEX, "")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+                .ifBlank { AppSettings.DEFAULT_USER_AGENT }
+        }
+
+        internal fun mergeCookieHeaderValues(vararg cookieStrings: String?): String? {
+            val merged = LinkedHashMap<String, String>()
+            cookieStrings.forEach { raw ->
+                if (raw.isNullOrBlank()) return@forEach
+                raw.split(';').forEach { part ->
+                    val trimmed = part.trim()
+                    val eq = trimmed.indexOf('=')
+                    if (eq > 0) {
+                        val key = trimmed.substring(0, eq).trim()
+                        val value = trimmed.substring(eq + 1).trim()
+                        if (key.isNotEmpty() && !merged.containsKey(key)) {
+                            merged[key] = value
+                        }
+                    }
+                }
+            }
+            return merged.entries
+                .joinToString("; ") { (k, v) -> "$k=$v" }
+                .takeIf { it.isNotBlank() }
+        }
 
         fun isGoFileDirectDownloadUrl(url: String): Boolean {
             val host = extractNormalizedHost(url) ?: return false

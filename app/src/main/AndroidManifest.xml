@@ -63,6 +63,9 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="mega.nz" />
                 <data android:scheme="https" android:host="gofile.io" />
+                <data android:scheme="https" android:host="pixeldrain.com" />
+                <data android:scheme="https" android:host="pixeldrain.net" />
+                <data android:scheme="https" android:host="pixeldrain.dev" />
             </intent-filter>
 
             <!-- Handle typed external download intents (video/*, audio/*, application/*, */*) from browsers -->

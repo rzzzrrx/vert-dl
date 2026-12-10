@@ -646,6 +646,7 @@ private fun DownloadItemCard(
         SourceType.DIRECT -> "Direct"
         SourceType.GOFILE -> "GoFile"
         SourceType.MEGA -> "Mega"
+        SourceType.PIXELDRAIN -> "Pixeldrain"
         SourceType.HLS -> "HLS"
         SourceType.DASH -> "DASH"
         SourceType.FTP -> "FTP"

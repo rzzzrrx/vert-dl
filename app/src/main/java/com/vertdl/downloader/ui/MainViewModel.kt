@@ -20,6 +20,7 @@ import com.vertdl.downloader.data.settings.AppSettings
 import com.vertdl.downloader.engine.DownloadErrorFormatter
 import com.vertdl.downloader.engine.EnqueueOptions
 import com.vertdl.downloader.engine.StandaloneConversionState
+import com.vertdl.downloader.engine.browser.BrowserSnifferHelper
 import com.vertdl.downloader.engine.network.ProxyUriParser
 import com.vertdl.downloader.engine.protocol.YtDlpEngine
 import com.vertdl.downloader.engine.resolver.LinkResolver
@@ -113,6 +114,8 @@ data class YtDlpUiState(
 data class ConverterScreenState(
     val selectedFilePath: String? = null,
     val selectedFileName: String? = null,
+    val selectedSourceUri: Uri? = null,
+    val isTempInputCopy: Boolean = false,
     val isProbing: Boolean = false,
     val probeInfo: MediaProbeInfo? = null,
     val format: AudioFormat = AudioFormat.M4A,
@@ -138,6 +141,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _sniffedLinks = MutableStateFlow<List<SniffedLink>>(emptyList())
     val sniffedLinks: StateFlow<List<SniffedLink>> = _sniffedLinks.asStateFlow()
+
+    private val _browserUrl = MutableStateFlow(BrowserSnifferHelper.DEFAULT_HOMEPAGE)
+    val browserUrl: StateFlow<String> = _browserUrl.asStateFlow()
+
+    fun updateBrowserUrl(url: String) {
+        val safe = url.trim()
+        if (safe.startsWith("http://", ignoreCase = true) ||
+            safe.startsWith("https://", ignoreCase = true)
+        ) {
+            _browserUrl.value = safe
+        }
+    }
 
     private val _converterState = MutableStateFlow(ConverterScreenState())
     val converterState: StateFlow<ConverterScreenState> = _converterState.asStateFlow()
@@ -613,9 +628,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     link.fileName.isNotBlank() &&
                     (existing.fileName.isBlank() ||
                         existing.fileName.startsWith("GoFile ", ignoreCase = true) ||
-                        existing.fileName.startsWith("Mega ", ignoreCase = true)) &&
+                        existing.fileName.startsWith("Mega ", ignoreCase = true) ||
+                        existing.fileName.startsWith("Pixeldrain ", ignoreCase = true)) &&
                     !link.fileName.startsWith("GoFile ", ignoreCase = true) &&
-                    !link.fileName.startsWith("Mega ", ignoreCase = true)
+                    !link.fileName.startsWith("Mega ", ignoreCase = true) &&
+                    !link.fileName.startsWith("Pixeldrain ", ignoreCase = true)
                 ) {
                     link.fileName
                 } else {
@@ -643,12 +660,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectLocalUriForConverter(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             _converterState.value = _converterState.value.copy(isProbing = true)
-            val cached = MediaStoreHelper.copyUriToTempFile(app, uri)
-            if (cached != null) {
-                val probe = orchestrator.probeFile(cached.absolutePath)
+            val directFile = MediaStoreHelper.resolveDirectReadableFile(app, uri)
+            val resolvedFile = directFile ?: MediaStoreHelper.copyUriToTempFile(app, uri)
+            val isTempCopy = directFile == null && resolvedFile != null
+            if (resolvedFile != null) {
+                val probe = orchestrator.probeFile(resolvedFile.absolutePath)
                 _converterState.value = _converterState.value.copy(
-                    selectedFilePath = cached.absolutePath,
-                    selectedFileName = cached.name,
+                    selectedFilePath = resolvedFile.absolutePath,
+                    selectedFileName = resolvedFile.name,
+                    selectedSourceUri = uri,
+                    isTempInputCopy = isTempCopy,
                     isProbing = false,
                     probeInfo = probe
                 )
@@ -658,11 +679,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectExistingFileForConverter(path: String, fileName: String) {
+    fun selectExistingFileForConverter(path: String, fileName: String, sourceUri: Uri? = null) {
         viewModelScope.launch {
             _converterState.value = _converterState.value.copy(
                 selectedFilePath = path,
                 selectedFileName = fileName,
+                selectedSourceUri = sourceUri,
+                isTempInputCopy = false,
                 isProbing = true
             )
             val probe = orchestrator.probeFile(path)
@@ -693,8 +716,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             format = st.format,
             bitrateKbps = st.bitrateKbps,
             deleteOriginal = st.deleteOriginal,
-            knownProbeInfo = st.probeInfo
+            knownProbeInfo = st.probeInfo,
+            sourceUri = st.selectedSourceUri,
+            isTempInputCopy = st.isTempInputCopy
         )
+    }
+
+    fun onStandaloneDeleteConfirmationResult(approved: Boolean) {
+        orchestrator.onStandaloneDeleteConfirmationResult(approved)
     }
 
     // Settings mutations

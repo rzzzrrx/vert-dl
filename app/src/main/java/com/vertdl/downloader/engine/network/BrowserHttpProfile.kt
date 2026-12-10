@@ -198,9 +198,25 @@ class BrowserHeaderInterceptor(
         val original = chain.request()
         val builder = original.newBuilder()
 
-        if (original.header("User-Agent") == null) {
-            builder.header("User-Agent", userAgentProvider())
+        val effectiveUa = original.header("User-Agent") ?: userAgentProvider().also {
+            builder.header("User-Agent", it)
         }
+        val chromeMajor = CHROME_MAJOR_REGEX.find(effectiveUa)?.groupValues?.getOrNull(1) ?: "131"
+        val isDesktopUa = !effectiveUa.contains("Mobile", ignoreCase = true) &&
+            !effectiveUa.contains("Android", ignoreCase = true) &&
+            (effectiveUa.contains("Windows NT", ignoreCase = true) ||
+                effectiveUa.contains("Macintosh", ignoreCase = true) ||
+                effectiveUa.contains("X11;", ignoreCase = true))
+        val isMobileUa = !isDesktopUa
+        val requestHost = original.url.host.lowercase()
+        val isPixeldrain = isPixeldrainHost(requestHost)
+        val refererHost = original.header("Referer")?.let { ref ->
+            runCatching { java.net.URI(ref).host?.lowercase() }.getOrNull()
+        }
+        val isSameOriginReferer = !refererHost.isNullOrBlank() &&
+            (refererHost == requestHost ||
+                refererHost.removePrefix("www.") == requestHost.removePrefix("www."))
+
         if (original.header("Accept") == null) {
             builder.header(
                 "Accept",
@@ -217,25 +233,39 @@ class BrowserHeaderInterceptor(
         if (original.header("Sec-CH-UA") == null) {
             builder.header(
                 "Sec-CH-UA",
-                "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""
+                "\"Google Chrome\";v=\"$chromeMajor\", \"Chromium\";v=\"$chromeMajor\", \"Not_A Brand\";v=\"24\""
             )
         }
         if (original.header("Sec-CH-UA-Mobile") == null) {
-            builder.header("Sec-CH-UA-Mobile", "?1")
+            builder.header("Sec-CH-UA-Mobile", if (isMobileUa) "?1" else "?0")
         }
         if (original.header("Sec-CH-UA-Platform") == null) {
-            builder.header("Sec-CH-UA-Platform", "\"Android\"")
+            builder.header("Sec-CH-UA-Platform", if (isMobileUa) "\"Android\"" else "\"Linux\"")
         }
         if (original.header("Sec-Fetch-Dest") == null) {
-            builder.header("Sec-Fetch-Dest", "empty")
+            builder.header("Sec-Fetch-Dest", if (isPixeldrain) "document" else "empty")
         }
         if (original.header("Sec-Fetch-Mode") == null) {
-            builder.header("Sec-Fetch-Mode", "cors")
+            builder.header("Sec-Fetch-Mode", if (isPixeldrain) "navigate" else "cors")
         }
         if (original.header("Sec-Fetch-Site") == null) {
-            builder.header("Sec-Fetch-Site", "cross-site")
+            val secFetchSite = when {
+                isPixeldrain || isSameOriginReferer -> "same-origin"
+                else -> "cross-site"
+            }
+            builder.header("Sec-Fetch-Site", secFetchSite)
         }
 
         return chain.proceed(builder.build())
+    }
+
+    companion object {
+        private val CHROME_MAJOR_REGEX = Regex("""Chrome/(\d+)""")
+        private val PIXELDRAIN_DOMAINS = setOf("pixeldrain.com", "pixeldrain.net", "pixeldrain.dev", "pixeldrain.eu")
+
+        internal fun isPixeldrainHost(host: String?): Boolean {
+            val normalized = host?.trim()?.lowercase()?.removePrefix("www.") ?: return false
+            return PIXELDRAIN_DOMAINS.any { d -> normalized == d || normalized.endsWith(".$d") }
+        }
     }
 }

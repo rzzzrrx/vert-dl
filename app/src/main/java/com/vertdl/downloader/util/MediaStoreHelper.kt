@@ -1,9 +1,12 @@
 package com.vertdl.downloader.util
 
 import android.app.DownloadManager
+import android.app.RecoverableSecurityException
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -23,9 +26,16 @@ import java.io.FileOutputStream
 
 object MediaStoreHelper {
 
+    sealed class DeleteMediaResult {
+        data object Deleted : DeleteMediaResult()
+        data class RequiresUserConfirmation(val intentSender: IntentSender) : DeleteMediaResult()
+        data class Failed(val reason: String) : DeleteMediaResult()
+    }
+
     const val DEFAULT_DOWNLOAD_RELATIVE_PATH = "Download/vert-dl"
     const val DEFAULT_AUDIO_RELATIVE_PATH = "Download/vert-dl/Converted"
     private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
+    private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
     private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "opus", "flac", "wav", "ogg", "mka", "aac")
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -193,18 +203,19 @@ object MediaStoreHelper {
 
         if (uri.scheme.equals("content", ignoreCase = true)) {
             val resolver = context.contentResolver
-            if (DocumentsContract.isDocumentUri(context, uri)) {
+            if (DocumentsContract.isDocumentUri(context, uri) && uri.authority != MEDIA_DOCUMENTS_AUTHORITY) {
                 val docDeleted = try {
                     DocumentsContract.deleteDocument(resolver, uri)
                 } catch (_: SecurityException) {
-                    return false
+                    false
                 } catch (_: Exception) {
                     false
                 }
                 if (docDeleted) return true
             }
+            val targetUri = resolveMediaStoreUriFromDocument(context, uri) ?: uri
             return try {
-                resolver.delete(uri, null, null) > 0
+                resolver.delete(targetUri, null, null) > 0
             } catch (_: SecurityException) {
                 false
             } catch (_: Exception) {
@@ -212,6 +223,177 @@ object MediaStoreHelper {
             }
         }
         return false
+    }
+
+    /**
+     * Deletes a user-selected source media file located in any folder (including external SAF
+     * folders outside `Download/vert-dl` on Android 10–15 Scoped Storage).
+     *
+     * Tries in order:
+     * 1. SAF `DocumentsContract.deleteDocument` on the picked document URI.
+     * 2. Direct `File.delete()` when writable + MediaStore cleanup.
+     * 3. Direct `ContentResolver.delete()` on the resolved MediaStore URI.
+     * 4. Android 10 `RecoverableSecurityException` or Android 11+ `MediaStore.createDeleteRequest`
+     *    confirmation `IntentSender` when the file is owned by another app.
+     */
+    fun deleteOriginalMedia(
+        context: Context,
+        sourceFile: File?,
+        sourceUri: Uri?
+    ): DeleteMediaResult {
+        val resolver = context.contentResolver
+
+        // 1. SAF document deletion (works directly for externalstorage.documents / downloads.documents)
+        if (sourceUri != null &&
+            sourceUri.scheme.equals("content", ignoreCase = true) &&
+            DocumentsContract.isDocumentUri(context, sourceUri) &&
+            sourceUri.authority != MEDIA_DOCUMENTS_AUTHORITY
+        ) {
+            val docDeleted = runCatching {
+                DocumentsContract.deleteDocument(resolver, sourceUri)
+            }.getOrDefault(false)
+            if (docDeleted) {
+                return DeleteMediaResult.Deleted
+            }
+        }
+
+        // Resolve the real on-disk file (skip app-internal cache/work temp copies)
+        val realFile = when {
+            sourceFile != null && !isInternalAppWorkingFile(context, sourceFile) -> sourceFile
+            sourceUri != null -> resolveDirectReadableFile(context, sourceUri)
+                ?.takeUnless { isInternalAppWorkingFile(context, it) }
+            else -> null
+        }
+
+        // 2. Direct filesystem delete (works on Android <= 9 or app-owned directories)
+        if (realFile != null && realFile.exists()) {
+            val deletedDirect = runCatching { realFile.delete() }.getOrDefault(false)
+            if (deletedDirect || !realFile.exists()) {
+                runCatching {
+                    MediaScannerConnection.scanFile(context, arrayOf(realFile.absolutePath), null, null)
+                }
+                return DeleteMediaResult.Deleted
+            }
+        }
+
+        // 3. Resolve MediaStore content URI (from media.documents, media URI, or DATA path query)
+        val mediaUri = resolveMediaStoreUri(context, realFile, sourceUri)
+        if (mediaUri != null) {
+            try {
+                if (resolver.delete(mediaUri, null, null) > 0) {
+                    return DeleteMediaResult.Deleted
+                }
+            } catch (sec: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                    return DeleteMediaResult.RequiresUserConfirmation(sec.userAction.actionIntent.intentSender)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val sender = runCatching {
+                        MediaStore.createDeleteRequest(resolver, listOf(mediaUri)).intentSender
+                    }.getOrNull()
+                    if (sender != null) {
+                        return DeleteMediaResult.RequiresUserConfirmation(sender)
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall through to createDeleteRequest / fallback attempts below
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (realFile == null || realFile.exists())) {
+                val sender = runCatching {
+                    MediaStore.createDeleteRequest(resolver, listOf(mediaUri)).intentSender
+                }.getOrNull()
+                if (sender != null) {
+                    return DeleteMediaResult.RequiresUserConfirmation(sender)
+                }
+            }
+        }
+
+        // 4. Generic content URI delete fallback
+        if (sourceUri != null && sourceUri.scheme.equals("content", ignoreCase = true) &&
+            sourceUri.authority != MEDIA_DOCUMENTS_AUTHORITY
+        ) {
+            val deleted = runCatching { resolver.delete(sourceUri, null, null) > 0 }.getOrDefault(false)
+            if (deleted) return DeleteMediaResult.Deleted
+        }
+
+        // 5. File URI fallback
+        if (sourceUri != null && sourceUri.scheme.equals("file", ignoreCase = true)) {
+            val f = sourceUri.path?.let(::File)
+            if (f != null && (!f.exists() || runCatching { f.delete() }.getOrDefault(false))) {
+                return DeleteMediaResult.Deleted
+            }
+        }
+
+        if (realFile != null && !realFile.exists()) {
+            return DeleteMediaResult.Deleted
+        }
+
+        return DeleteMediaResult.Failed("Android storage denied deletion")
+    }
+
+    internal fun parseMediaDocumentId(docId: String?): Pair<String, Long>? {
+        val raw = docId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val sep = raw.indexOf(':')
+        if (sep <= 0) return null
+        val type = raw.substring(0, sep).lowercase()
+        val id = raw.substring(sep + 1).toLongOrNull() ?: return null
+        return type to id
+    }
+
+    internal fun resolveMediaStoreUriFromDocument(context: Context, uri: Uri): Uri? {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return null
+        if (uri.authority == MediaStore.AUTHORITY) return uri
+        if (uri.authority != MEDIA_DOCUMENTS_AUTHORITY) return null
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+        val (type, id) = parseMediaDocumentId(docId) ?: return null
+        val collection = when (type) {
+            "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            else -> MediaStore.Files.getContentUri("external")
+        }
+        return ContentUris.withAppendedId(collection, id)
+    }
+
+    private fun resolveMediaStoreUri(context: Context, file: File?, sourceUri: Uri?): Uri? {
+        if (sourceUri != null) {
+            resolveMediaStoreUriFromDocument(context, sourceUri)?.let { return it }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                DocumentsContract.isDocumentUri(context, sourceUri)
+            ) {
+                runCatching { MediaStore.getMediaUri(context, sourceUri) }.getOrNull()?.let { return it }
+            }
+        }
+        val path = file?.absolutePath?.takeIf { it.isNotBlank() } ?: return null
+        val resolver = context.contentResolver
+        val collections = listOf(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external")
+        )
+        @Suppress("DEPRECATION")
+        val dataCol = MediaStore.MediaColumns.DATA
+        for (collection in collections) {
+            val found = runCatching {
+                resolver.query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "$dataCol = ?",
+                    arrayOf(path),
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        ContentUris.withAppendedId(collection, id)
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun isInPublicMediaDirectory(file: File): Boolean {

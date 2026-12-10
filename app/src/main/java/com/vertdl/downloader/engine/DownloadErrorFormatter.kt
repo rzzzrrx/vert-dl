@@ -95,6 +95,45 @@ object DownloadErrorFormatter {
                         nextStep = "Wait briefly or lower connections in Settings, then tap Retry to resume from the last saved chunk."
                     )
                 }
+                throwable.statusCode == 403 && !throwable.errorCode.isNullOrBlank() -> {
+                    when (throwable.errorCode) {
+                        "file_rate_limited_captcha_required",
+                        "virus_detected_captcha_required",
+                        "ip_download_limited_captcha_required",
+                        "server_overload_captcha_required" -> FormattedDownloadError(
+                            category = FailureCategory.RATE_LIMITED,
+                            title = "Captcha required (HTTP 403)",
+                            detail = throwable.message ?: "Host requires a captcha check before downloading.",
+                            nextStep = "Open this link in the Browser tab, complete the captcha, and tap Download/Grab."
+                        )
+                        "max_concurrent_downloads" -> FormattedDownloadError(
+                            category = FailureCategory.RATE_LIMITED,
+                            title = "Too many connections (HTTP 403)",
+                            detail = throwable.message ?: "Host rejected extra parallel download connections.",
+                            nextStep = "Set Connections to Auto or 1, wait a moment, then tap Retry."
+                        )
+                        "transfer_limit_exceeded",
+                        "download_limit_exceeded" -> FormattedDownloadError(
+                            category = FailureCategory.RATE_LIMITED,
+                            title = "Host transfer limit reached (HTTP 403)",
+                            detail = throwable.message ?: "Free download quota exceeded on this host.",
+                            nextStep = "Wait for the quota to reset, switch network/proxy, or sign in via Browser."
+                        )
+                        "hotlink_detected",
+                        "embed_not_allowed" -> FormattedDownloadError(
+                            category = FailureCategory.FILE_NOT_FOUND,
+                            title = "Hotlink blocked (HTTP 403)",
+                            detail = throwable.message ?: "Host blocked direct hotlinking.",
+                            nextStep = "Open the page in the Browser tab and tap Grab, or paste the /u/ link instead."
+                        )
+                        else -> FormattedDownloadError(
+                            category = FailureCategory.FILE_NOT_FOUND,
+                            title = "Access denied (HTTP 403)",
+                            detail = throwable.message ?: "Access denied (HTTP 403).",
+                            nextStep = "Open the link in the Browser tab or tap Retry to refresh."
+                        )
+                    }
+                }
                 throwable.statusCode == 404 || throwable.statusCode == 410 || throwable.statusCode == 403 -> {
                     val reason = when (throwable.statusCode) {
                         404 -> "File not found on server (HTTP 404)."

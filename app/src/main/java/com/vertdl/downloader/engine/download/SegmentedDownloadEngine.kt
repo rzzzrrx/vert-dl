@@ -103,6 +103,11 @@ class HostProfileTracker(
         return profiles[normalized]
     }
 
+    fun isSingleConnectionHost(host: String?): Boolean {
+        val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+        return isKnownSingleConnectionHost(normalized)
+    }
+
     fun isRateLimited(host: String?): Boolean {
         val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
         return isKnownRateLimitedHost(normalized) || (profiles[normalized]?.rateLimited == true)
@@ -175,6 +180,10 @@ class HostProfileTracker(
     }
 
     companion object {
+        private val SINGLE_CONNECTION_HOST_TOKENS = listOf(
+            "pixeldrain"
+        )
+
         private val RATE_LIMITED_HOST_TOKENS = listOf(
             "bunkr",
             "bunkrr",
@@ -189,6 +198,11 @@ class HostProfileTracker(
 
         fun extractHost(url: String): String? =
             runCatching { URI(url).host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } }.getOrNull()
+
+        fun isKnownSingleConnectionHost(host: String?): Boolean {
+            val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+            return SINGLE_CONNECTION_HOST_TOKENS.any { token -> normalized.contains(token) }
+        }
 
         fun isKnownRateLimitedHost(host: String?): Boolean {
             val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
@@ -211,10 +225,16 @@ class HostProfileTracker(
 internal class ChunkHttpException(
     val statusCode: Int,
     val retryAfterMs: Long?,
-    message: String
+    message: String,
+    val errorCode: String? = null
 ) : IOException(message) {
     val isRateLimited: Boolean get() = statusCode == 429
-    val isThrottled: Boolean get() = statusCode == 429 || statusCode == 503 || statusCode == 420 || statusCode == 509
+    val isThrottled: Boolean
+        get() = statusCode == 429 ||
+            statusCode == 503 ||
+            statusCode == 420 ||
+            statusCode == 509 ||
+            (statusCode == 403 && errorCode == "max_concurrent_downloads")
     val isRetryable: Boolean get() = isThrottled || statusCode == 408 || statusCode >= 500
 }
 
@@ -287,9 +307,21 @@ class SegmentedDownloadEngine(
         private const val SCALE_CLIMB_NUMERATOR = 108L
         private const val SCALE_CLIMB_DENOMINATOR = 100L
         private val HTTP1_FALLBACK_STATUS_CODES = setOf(403, 421, 426, 505)
+        private val JSON_VALUE_FIELD_REGEX = Regex("\"value\"\\s*:\\s*\"([^\"]+)\"")
+        private val JSON_MESSAGE_FIELD_REGEX = Regex("\"message\"\\s*:\\s*\"([^\"]+)\"")
+
+        internal fun parseApiErrorDetails(statusCode: Int, bodySnippet: String?): Pair<String?, String?> {
+            if (statusCode != 403 || bodySnippet.isNullOrBlank()) return null to null
+            val code = JSON_VALUE_FIELD_REGEX.find(bodySnippet)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+            val msg = JSON_MESSAGE_FIELD_REGEX.find(bodySnippet)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+            return code to msg
+        }
 
         internal fun shouldFallbackFromHttp1ToH2(ioe: IOException): Boolean {
             if (ioe is ChunkHttpException) {
+                if (ioe.statusCode == 403 && ioe.errorCode != null) {
+                    return false
+                }
                 return ioe.statusCode in HTTP1_FALLBACK_STATUS_CODES
             }
             var current: Throwable? = ioe
@@ -553,8 +585,13 @@ class SegmentedDownloadEngine(
         val isAutoMode = threadCount <= 0
         val host = HostProfileTracker.extractHost(directUrl)
         val hostProfile = hostProfileTracker.profileFor(host)
+        val knownSingleConnectionHost = hostProfileTracker.isSingleConnectionHost(host)
         val knownHostRateLimited = hostProfileTracker.isRateLimited(host)
-        val maxWorkers = if (isAutoMode) AUTO_MAX_THREADS else threadCount.coerceIn(1, 16)
+        val maxWorkers = when {
+            isAutoMode && knownSingleConnectionHost -> 1
+            isAutoMode -> AUTO_MAX_THREADS
+            else -> threadCount.coerceIn(1, 16)
+        }
         val effectiveProbeThreshold = if (isAutoMode) {
             minOf(autoBandwidthProbeThresholdBytes, AUTO_MODE_PROBE_MIN_BYTES)
         } else {
@@ -563,7 +600,8 @@ class SegmentedDownloadEngine(
 
         // Multi-segment range downloads use dedicated HTTP/1.1 connections per worker so requests
         // do not coalesce onto a single HTTP/2 TCP socket, with seamless H2 fallback on strict hosts.
-        val useHttp1Workers = supportsRange &&
+        val useHttp1Workers = maxWorkers > 1 &&
+            supportsRange &&
             totalBytes > MIN_SPLIT_BYTES &&
             activeClient.protocols != listOf(Protocol.HTTP_1_1)
         val http1WorkerClient = if (useHttp1Workers) {
@@ -1104,10 +1142,22 @@ class SegmentedDownloadEngine(
                 onResponseHeaders?.invoke(resp.headers)
                 if (!resp.isSuccessful && resp.code != 206) {
                     val retryAfterMs = parseRetryAfterMs(resp.header("Retry-After"))
+                    val bodySnippet = if (resp.code == 403) {
+                        runCatching { resp.peekBody(1024L).string() }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val (apiCode, apiMessage) = parseApiErrorDetails(resp.code, bodySnippet)
+                    val detailMessage = when {
+                        apiCode != null && apiMessage != null -> "HTTP ${resp.code} ($apiCode): $apiMessage"
+                        apiCode != null -> "HTTP ${resp.code} ($apiCode) on chunk ${initialChunk.id}"
+                        else -> "HTTP ${resp.code} on chunk ${initialChunk.id}"
+                    }
                     throw ChunkHttpException(
                         statusCode = resp.code,
                         retryAfterMs = retryAfterMs,
-                        message = "HTTP ${resp.code} on chunk ${initialChunk.id}"
+                        message = detailMessage,
+                        errorCode = apiCode
                     )
                 }
                 val stream = resp.body?.byteStream()
@@ -1267,10 +1317,22 @@ class SegmentedDownloadEngine(
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val retryAfterMs = parseRetryAfterMs(resp.header("Retry-After"))
+                    val bodySnippet = if (resp.code == 403) {
+                        runCatching { resp.peekBody(1024L).string() }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val (apiCode, apiMessage) = parseApiErrorDetails(resp.code, bodySnippet)
+                    val detailMessage = when {
+                        apiCode != null && apiMessage != null -> "HTTP ${resp.code} ($apiCode): $apiMessage"
+                        apiCode != null -> "HTTP ${resp.code} ($apiCode) while downloading"
+                        else -> "HTTP ${resp.code} while downloading"
+                    }
                     throw ChunkHttpException(
                         statusCode = resp.code,
                         retryAfterMs = retryAfterMs,
-                        message = "HTTP ${resp.code} while downloading"
+                        message = detailMessage,
+                        errorCode = apiCode
                     )
                 }
                 val total = knownTotalBytes.takeIf { it > 0L }

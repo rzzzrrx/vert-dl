@@ -112,7 +112,10 @@ class VertDlApp : Application() {
             linkResolver = LinkResolver(
                 httpClient = httpClient,
                 ftpEngine = ftpEngine,
-                goFileTokenProvider = WebViewGoFileTokenProvider(this)
+                goFileTokenProvider = WebViewGoFileTokenProvider(this),
+                cookieProvider = { url ->
+                    runCatching { android.webkit.CookieManager.getInstance().getCookie(url) }.getOrNull()
+                }
             ),
             downloadEngine = segmentedEngine,
             ffmpegConverter = FfmpegAudioConverter(),

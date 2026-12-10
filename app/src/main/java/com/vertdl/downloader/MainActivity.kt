@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
             val settings by viewModel.settings.collectAsState()
             val addDialog by viewModel.addDialog.collectAsState()
             val sniffedLinks by viewModel.sniffedLinks.collectAsState()
+            val browserUrl by viewModel.browserUrl.collectAsState()
             val converterState by viewModel.converterState.collectAsState()
             val standaloneConversion by viewModel.standaloneConversion.collectAsState()
             val clipboardDetection by viewModel.clipboardDetection.collectAsState()
@@ -184,6 +185,8 @@ class MainActivity : ComponentActivity() {
                                 onConvertNow = viewModel::convertTaskNow
                             )
                             AppTab.BROWSER -> BrowserSnifferScreen(
+                                initialUrl = browserUrl,
+                                onUrlChanged = viewModel::updateBrowserUrl,
                                 sniffedLinks = sniffedLinks,
                                 onSniffedLink = viewModel::recordSniffedLink,
                                 onClearSniffed = viewModel::clearSniffedLinks,
@@ -204,7 +207,8 @@ class MainActivity : ComponentActivity() {
                                 onFormatChange = viewModel::updateConverterFormat,
                                 onBitrateChange = viewModel::updateConverterBitrate,
                                 onDeleteOriginalChange = viewModel::updateConverterDeleteOriginal,
-                                onStartConversion = viewModel::startStandaloneConversion
+                                onStartConversion = viewModel::startStandaloneConversion,
+                                onDeleteConfirmationResult = viewModel::onStandaloneDeleteConfirmationResult
                             )
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,

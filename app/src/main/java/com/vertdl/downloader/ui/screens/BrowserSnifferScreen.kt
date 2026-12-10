@@ -2,20 +2,20 @@ package com.vertdl.downloader.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Message
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,34 +26,48 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +75,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,26 +116,55 @@ private class VertDlSnifferBridge(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BrowserSnifferScreen(
+    initialUrl: String = BrowserSnifferHelper.DEFAULT_HOMEPAGE,
+    onUrlChanged: (String) -> Unit = {},
     sniffedLinks: List<SniffedLink>,
     onSniffedLink: (SniffedLink) -> Unit,
     onClearSniffed: () -> Unit,
     onGrabUrl: (url: String, headers: Map<String, String>) -> Unit
 ) {
-    var addressText by remember { mutableStateOf("https://gofile.io/") }
+    val startUrl = remember(initialUrl) {
+        initialUrl.trim().takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: BrowserSnifferHelper.DEFAULT_HOMEPAGE
+    }
+    var addressText by remember { mutableStateOf(startUrl) }
     var loadProgress by remember { mutableIntStateOf(0) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var showSniffSheet by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var adBlockEnabled by remember { mutableStateOf(true) }
+    var desktopMode by remember { mutableStateOf(false) }
     var blockedCount by remember { mutableIntStateOf(0) }
-    val currentPageUrlRef = remember { AtomicReference("https://gofile.io/") }
+
+    val currentPageUrlRef = remember { AtomicReference(startUrl) }
+    val defaultMobileUaRef = remember { AtomicReference<String?>(null) }
     val cachedUserAgentRef = remember { AtomicReference<String?>(null) }
+    val focusManager = LocalFocusManager.current
+    val clipboardManager = LocalClipboardManager.current
+
+    fun flushCookiesQuietly() {
+        runCatching { CookieManager.getInstance().flush() }
+    }
 
     fun collectCookiesForUrl(url: String): String? {
-        val primary = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        val secondary = if (LinkResolver.isGoFileUrl(url) || LinkResolver.isGoFileDirectDownloadUrl(url)) {
-            runCatching { CookieManager.getInstance().getCookie("https://gofile.io/") }.getOrNull()
-        } else {
-            null
+        flushCookiesQuietly()
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return null
+        val primary = runCatching { cm.getCookie(url) }.getOrNull()
+        val secondary = when {
+            LinkResolver.isGoFileUrl(url) || LinkResolver.isGoFileDirectDownloadUrl(url) ->
+                runCatching { cm.getCookie("https://gofile.io/") }.getOrNull()
+            LinkResolver.isPixeldrainUrl(url) -> {
+                val host = LinkResolver.extractNormalizedHost(url) ?: "pixeldrain.com"
+                val rootCookie = runCatching { cm.getCookie("https://$host/") }.getOrNull()
+                val viewerCookie = LinkResolver.buildPixeldrainViewerUrl(url)?.let { viewer ->
+                    runCatching { cm.getCookie(viewer) }.getOrNull()
+                }
+                BrowserSnifferHelper.mergeCookieStrings(viewerCookie, rootCookie)
+            }
+            else -> null
         }
         return BrowserSnifferHelper.mergeCookieStrings(primary, secondary)
     }
@@ -127,8 +174,30 @@ fun BrowserSnifferScreen(
         explicitReferer: String? = null,
         explicitUa: String? = null
     ): Map<String, String> {
-        val cookie = collectCookiesForUrl(url)
-        val ua = explicitUa?.takeIf { it.isNotBlank() } ?: cachedUserAgentRef.get()
+        val cookie = BrowserSnifferHelper.mergeCookieStrings(
+            collectCookiesForUrl(url),
+            YtDlpEngine.collectWebViewCookiesForUrl(url)
+        )
+        val ua = BrowserSnifferHelper.sanitizeWebViewUserAgent(
+            explicitUa?.takeIf { it.isNotBlank() } ?: cachedUserAgentRef.get()
+        )
+
+        val pixeldrainTarget = LinkResolver.parsePixeldrainLink(url)
+        if (pixeldrainTarget != null) {
+            val refPath = when (pixeldrainTarget) {
+                is LinkResolver.Companion.ParsedPixeldrainTarget.File -> "/u/${pixeldrainTarget.fileId}"
+                is LinkResolver.Companion.ParsedPixeldrainTarget.FileList -> "/l/${pixeldrainTarget.listId}"
+                is LinkResolver.Companion.ParsedPixeldrainTarget.Filesystem -> "/d/${pixeldrainTarget.fsId}"
+            }
+            return LinkResolver.buildPixeldrainHeaders(
+                host = pixeldrainTarget.host,
+                refererPath = refPath,
+                userAgent = ua,
+                cookie = cookie,
+                isApiMetadata = false
+            )
+        }
+
         val referer = explicitReferer?.takeIf { it.isNotBlank() }
             ?: when {
                 LinkResolver.isGoFileUrl(url) || LinkResolver.isGoFileDirectDownloadUrl(url) -> "https://gofile.io/"
@@ -138,7 +207,7 @@ fun BrowserSnifferScreen(
         return buildMap {
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
             if (!referer.isNullOrBlank()) put("Referer", referer)
-            if (!ua.isNullOrBlank()) put("User-Agent", ua)
+            if (ua.isNotBlank()) put("User-Agent", ua)
         }
     }
 
@@ -151,17 +220,60 @@ fun BrowserSnifferScreen(
         }
     }
 
-    fun navigateTo(raw: String) {
-        val trimmed = raw.trim()
-        val url = when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
-            else -> "https://duckduckgo.com/?q=${trimmed.replace(" ", "+")}"
+    fun updateNavigationState(view: WebView?, url: String?) {
+        val safeUrl = url?.trim().orEmpty()
+        if (safeUrl.startsWith("http://", ignoreCase = true) ||
+            safeUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            addressText = safeUrl
+            currentPageUrlRef.set(safeUrl)
+            onUrlChanged(safeUrl)
         }
+        canGoBack = view?.canGoBack() == true
+        canGoForward = view?.canGoForward() == true
+    }
+
+    fun navigateTo(raw: String) {
+        val url = BrowserSnifferHelper.buildNavigationUrl(raw)
+        focusManager.clearFocus()
         addressText = url
         currentPageUrlRef.set(url)
+        onUrlChanged(url)
         webViewRef?.loadUrl(url)
     }
+
+    fun grabCurrentPage() {
+        val targetUrl = webViewRef?.url?.takeIf { it.isNotBlank() }
+            ?: currentPageUrlRef.get()
+            ?: addressText
+        val headers = buildHeadersForUrl(
+            url = targetUrl,
+            explicitReferer = targetUrl,
+            explicitUa = webViewRef?.settings?.userAgentString
+        )
+        onGrabUrl(targetUrl, headers)
+    }
+
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.onPause()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    val isCurrentPageGrabbable = BrowserSnifferHelper.isGrabbablePageUrl(addressText)
+    val isLoading = loadProgress in 1..99
+    val captureBadgeCount = sniffedLinks.size + if (
+        isCurrentPageGrabbable && sniffedLinks.none { it.url == addressText }
+    ) 1 else 0
 
     Box(
         modifier = Modifier
@@ -169,7 +281,7 @@ fun BrowserSnifferScreen(
             .background(MaterialTheme.colorScheme.background)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Address bar + navigation controls
+            // Single sleek 1DM-style top navigation & DuckDuckGo search bar (no extra chip/tab strip)
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth()
@@ -178,108 +290,211 @@ fun BrowserSnifferScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        IconButton(onClick = { webViewRef?.goBack() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        IconButton(
+                            onClick = { webViewRef?.goBack() },
+                            enabled = canGoBack,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
-                        IconButton(onClick = { webViewRef?.goForward() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Forward")
-                        }
-                        OutlinedTextField(
-                            value = addressText,
-                            onValueChange = { addressText = it },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(onGo = { navigateTo(addressText) }),
-                            modifier = Modifier.weight(1f),
-                            placeholder = { Text("Enter URL or media link") }
-                        )
-                        IconButton(onClick = { webViewRef?.reload() }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Reload")
-                        }
-                    }
 
-                    // Quick source shortcuts + AdBlock toggle
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = adBlockEnabled,
+                        IconButton(
+                            onClick = { navigateTo(BrowserSnifferHelper.DEFAULT_HOMEPAGE) },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Home,
+                                contentDescription = "DuckDuckGo Home",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        // Compact pill address / DuckDuckGo search bar
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(start = 12.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (addressText.startsWith("https://", ignoreCase = true)) {
+                                        Icons.Default.Lock
+                                    } else {
+                                        Icons.Default.Search
+                                    },
+                                    contentDescription = null,
+                                    tint = if (addressText.startsWith("https://", ignoreCase = true)) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (addressText.isBlank()) {
+                                        Text(
+                                            text = "Search DuckDuckGo or URL",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = addressText,
+                                        onValueChange = { addressText = it },
+                                        singleLine = true,
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                        keyboardActions = KeyboardActions(onGo = { navigateTo(addressText) }),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (isLoading) {
+                                            webViewRef?.stopLoading()
+                                            loadProgress = 100
+                                        } else {
+                                            webViewRef?.reload()
+                                        }
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                        contentDescription = if (isLoading) "Stop" else "Reload",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(
                             onClick = {
                                 adBlockEnabled = !adBlockEnabled
                                 webViewRef?.reload()
                             },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Default.Shield,
-                                    contentDescription = "AdBlock",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = {
-                                Text(if (adBlockEnabled) "AdBlock ($blockedCount)" else "AdBlock OFF")
-                            }
-                        )
-                        if (BrowserSnifferHelper.isGrabbablePageUrl(addressText)) {
-                            AssistChip(
-                                onClick = {
-                                    val targetUrl = webViewRef?.url?.takeIf { it.isNotBlank() } ?: addressText
-                                    val cookie = BrowserSnifferHelper.mergeCookieStrings(
-                                        YtDlpEngine.collectWebViewCookiesForUrl(targetUrl),
-                                        collectCookiesForUrl(targetUrl)
-                                    )
-                                    val ua = webViewRef?.settings?.userAgentString ?: cachedUserAgentRef.get()
-                                    val pageHeaders = buildMap {
-                                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                                        if (!ua.isNullOrBlank()) put("User-Agent", ua)
-                                        if (targetUrl.startsWith("http", ignoreCase = true)) put("Referer", targetUrl)
-                                    }
-                                    onGrabUrl(targetUrl, pageHeaders)
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = if (adBlockEnabled) "AdBlock ON ($blockedCount blocked)" else "AdBlock OFF",
+                                tint = if (adBlockEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                leadingIcon = { Icon(Icons.Default.Download, null) },
-                                label = { Text(BrowserSnifferHelper.grabButtonLabel(addressText)) }
+                                modifier = Modifier.size(20.dp)
                             )
                         }
-                        AssistChip(
-                            onClick = { navigateTo("https://m.youtube.com/shorts") },
-                            label = { Text("YT Shorts") }
-                        )
-                        AssistChip(
-                            onClick = { navigateTo("https://www.tiktok.com/") },
-                            label = { Text("TikTok") }
-                        )
-                        AssistChip(
-                            onClick = { navigateTo("https://www.instagram.com/reels/") },
-                            label = { Text("Instagram") }
-                        )
-                        AssistChip(
-                            onClick = { navigateTo("https://m.facebook.com/reel/") },
-                            label = { Text("Facebook") }
-                        )
-                        AssistChip(
-                            onClick = { navigateTo("https://gofile.io/") },
-                            label = { Text("GoFile.io") }
-                        )
-                        AssistChip(
-                            onClick = { navigateTo("https://mega.nz/") },
-                            label = { Text("Mega.nz") }
-                        )
+
+                        Box {
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "Browser Menu",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Forward") },
+                                    leadingIcon = {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+                                    },
+                                    enabled = canGoForward,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        webViewRef?.goForward()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (desktopMode) "Mobile Site" else "Desktop Site") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.DesktopWindows, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        desktopMode = !desktopMode
+                                        webViewRef?.let { wv ->
+                                            val nextUa = if (desktopMode) {
+                                                BrowserSnifferHelper.DESKTOP_USER_AGENT
+                                            } else {
+                                                defaultMobileUaRef.get()
+                                                    ?: BrowserSnifferHelper.sanitizeWebViewUserAgent(null)
+                                            }
+                                            wv.settings.userAgentString = nextUa
+                                            cachedUserAgentRef.set(nextUa)
+                                            wv.reload()
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Copy Page URL") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val copyTarget = webViewRef?.url?.takeIf { it.isNotBlank() } ?: addressText
+                                        clipboardManager.setText(AnnotatedString(copyTarget))
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Clear Captured (${sniffedLinks.size})") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.DeleteSweep, contentDescription = null)
+                                    },
+                                    enabled = sniffedLinks.isNotEmpty(),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onClearSniffed()
+                                    }
+                                )
+                            }
+                        }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
                 }
             }
 
-            if (loadProgress in 1..99) {
+            if (isLoading) {
                 LinearProgressIndicator(
                     progress = { loadProgress / 100f },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
                 )
             }
 
@@ -288,10 +503,25 @@ fun BrowserSnifferScreen(
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.setSupportZoom(true)
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
                         settings.mediaPlaybackRequiresUserGesture = true
+                        settings.allowContentAccess = true
+                        settings.allowFileAccess = false
                         settings.javaScriptCanOpenWindowsAutomatically = false
-                        settings.setSupportMultipleWindows(false)
-                        cachedUserAgentRef.set(settings.userAgentString)
+                        settings.setSupportMultipleWindows(true)
+
+                        val cleanMobileUa = BrowserSnifferHelper.sanitizeWebViewUserAgent(settings.userAgentString)
+                        defaultMobileUaRef.set(cleanMobileUa)
+                        settings.userAgentString = cleanMobileUa
+                        cachedUserAgentRef.set(cleanMobileUa)
+
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
@@ -303,12 +533,15 @@ fun BrowserSnifferScreen(
                                         pageUrl.startsWith("https://", ignoreCase = true)
                                     ) {
                                         currentPageUrlRef.set(pageUrl)
-                                        webViewInstance.post { addressText = pageUrl }
+                                        webViewInstance.post { updateNavigationState(webViewInstance, pageUrl) }
                                         sniffPageIfSupported(pageUrl, pageTitle)
                                     }
                                 },
                                 onDiscoveredUrlCallback = { discoveredUrl, label ->
-                                    if (LinkResolver.isGoFileUrl(discoveredUrl) || LinkResolver.isMegaUrl(discoveredUrl)) {
+                                    if (LinkResolver.isGoFileUrl(discoveredUrl) ||
+                                        LinkResolver.isMegaUrl(discoveredUrl) ||
+                                        LinkResolver.isPixeldrainUrl(discoveredUrl)
+                                    ) {
                                         sniffPageIfSupported(discoveredUrl, label)
                                     } else if (BrowserSnifferHelper.isSniffableMediaUrl(discoveredUrl)) {
                                         val headers = buildHeadersForUrl(discoveredUrl)
@@ -335,29 +568,88 @@ fun BrowserSnifferScreen(
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 loadProgress = newProgress
                             }
+
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: Message?
+                            ): Boolean {
+                                if (!isUserGesture && adBlockEnabled) {
+                                    blockedCount++
+                                    return false
+                                }
+                                val parent = view ?: return false
+                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+
+                                // Route legitimate target="_blank" / window.open clicks into the single tab
+                                val tempWebView = WebView(parent.context)
+                                var handled = false
+                                fun handlePopupTarget(rawUrl: String?) {
+                                    if (handled) return
+                                    val popupUrl = rawUrl?.trim().orEmpty()
+                                    if (popupUrl.isEmpty() || popupUrl.equals("about:blank", ignoreCase = true)) return
+                                    handled = true
+                                    tempWebView.stopLoading()
+                                    parent.post { runCatching { tempWebView.destroy() } }
+                                    if (!popupUrl.startsWith("http://", ignoreCase = true) &&
+                                        !popupUrl.startsWith("https://", ignoreCase = true)
+                                    ) {
+                                        return
+                                    }
+                                    if (adBlockEnabled && AdBlocker.shouldBlock(popupUrl, isMainFrame = true)) {
+                                        blockedCount++
+                                        return
+                                    }
+                                    if (LinkResolver.isPixeldrainDirectFileUrl(popupUrl)) {
+                                        onGrabUrl(popupUrl, buildHeadersForUrl(popupUrl))
+                                    } else {
+                                        navigateTo(popupUrl)
+                                    }
+                                }
+
+                                tempWebView.webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        popupView: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        handlePopupTarget(request?.url?.toString())
+                                        return true
+                                    }
+
+                                    override fun onPageStarted(
+                                        popupView: WebView?,
+                                        url: String?,
+                                        favicon: Bitmap?
+                                    ) {
+                                        handlePopupTarget(url)
+                                    }
+                                }
+                                transport.webView = tempWebView
+                                resultMsg.sendToTarget()
+                                return true
+                            }
                         }
 
                         webViewClient = object : WebViewClient() {
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                updateNavigationState(view, url)
                                 if (!url.isNullOrBlank()) {
-                                    addressText = url
-                                    currentPageUrlRef.set(url)
                                     sniffPageIfSupported(url, view?.title)
                                 }
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                                 super.doUpdateVisitedHistory(view, url, isReload)
+                                updateNavigationState(view, url)
                                 if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
-                                    addressText = url
-                                    currentPageUrlRef.set(url)
                                     sniffPageIfSupported(url, view?.title)
                                 }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
+                                updateNavigationState(view, url)
                                 if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
-                                    currentPageUrlRef.set(url)
                                     sniffPageIfSupported(url, view?.title)
                                 }
                                 view?.evaluateJavascript(BrowserSnifferHelper.SNIFFER_BRIDGE_JS, null)
@@ -380,6 +672,25 @@ fun BrowserSnifferScreen(
                                 if (adBlockEnabled && AdBlocker.shouldBlock(targetUrl, isMainFrame = request.isForMainFrame)) {
                                     blockedCount++
                                     return true
+                                }
+
+                                // Prevent Pixeldrain HTTP 403 hotlink_detected on direct API clicks or external referers
+                                if (request.isForMainFrame && LinkResolver.isPixeldrainUrl(targetUrl)) {
+                                    if (LinkResolver.isPixeldrainDirectFileUrl(targetUrl)) {
+                                        val headers = buildHeadersForUrl(
+                                            url = targetUrl,
+                                            explicitUa = view?.settings?.userAgentString
+                                        )
+                                        onGrabUrl(targetUrl, headers)
+                                        return true
+                                    }
+                                    val currentHost = currentPageUrlRef.get()?.let { LinkResolver.extractNormalizedHost(it) }
+                                    if (!LinkResolver.isPixeldrainHost(currentHost)) {
+                                        // Direct load clears external Referer (e.g. DuckDuckGo/forums) cleanly
+                                        updateNavigationState(view, targetUrl)
+                                        view?.loadUrl(targetUrl)
+                                        return true
+                                    }
                                 }
                                 return false
                             }
@@ -404,7 +715,13 @@ fun BrowserSnifferScreen(
                                             explicitReferer = request.requestHeaders?.get("Referer"),
                                             explicitUa = request.requestHeaders?.get("User-Agent")
                                         )
-                                        val name = LinkResolver.extractFileName(null, reqUrl, null)
+                                        val name = if (LinkResolver.isPixeldrainDirectFileUrl(reqUrl)) {
+                                            val parsed = LinkResolver.parsePixeldrainLink(reqUrl) as? LinkResolver.Companion.ParsedPixeldrainTarget.File
+                                            parsed?.let { "Pixeldrain (${it.fileId})" }
+                                                ?: LinkResolver.extractFileName(null, reqUrl, null)
+                                        } else {
+                                            LinkResolver.extractFileName(null, reqUrl, null)
+                                        }
                                         onSniffedLink(
                                             SniffedLink(
                                                 url = reqUrl,
@@ -471,7 +788,7 @@ fun BrowserSnifferScreen(
                             }
                         )
 
-                        loadUrl(addressText)
+                        loadUrl(startUrl)
                         webViewRef = this
                     }
                 },
@@ -481,26 +798,39 @@ fun BrowserSnifferScreen(
             )
         }
 
-        // Calm floating media sniffer button
+        // 1DM-style floating media & download capture badge button
         ExtendedFloatingActionButton(
             onClick = { showSniffSheet = true },
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            containerColor = if (captureBadgeCount > 0) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.primaryContainer
+            },
+            contentColor = if (captureBadgeCount > 0) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            },
             shape = RoundedCornerShape(16.dp),
             icon = {
                 BadgedBox(
                     badge = {
-                        if (sniffedLinks.isNotEmpty()) {
-                            Badge { Text("${sniffedLinks.size}") }
+                        if (captureBadgeCount > 0) {
+                            Badge { Text("$captureBadgeCount") }
                         }
                     }
                 ) {
-                    Icon(Icons.Default.Radar, contentDescription = "Sniffed Media")
+                    Icon(
+                        imageVector = if (isCurrentPageGrabbable) Icons.Default.Download else Icons.Default.Radar,
+                        contentDescription = "Captured Media"
+                    )
                 }
             },
-            text = { Text("Sniffed") },
+            text = {
+                Text(if (isCurrentPageGrabbable) "Grab" else "Captured")
+            },
             modifier = Modifier
-                .align(Alignment.BottomStart)
+                .align(Alignment.BottomEnd)
                 .padding(16.dp)
         )
     }
@@ -521,7 +851,7 @@ fun BrowserSnifferScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Captured Media Links (${sniffedLinks.size})",
+                        text = "Captured Downloads (${sniffedLinks.size})",
                         style = MaterialTheme.typography.titleMedium
                     )
                     if (sniffedLinks.isNotEmpty()) {
@@ -531,15 +861,61 @@ fun BrowserSnifferScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                if (sniffedLinks.isEmpty()) {
+
+                if (isCurrentPageGrabbable) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                showSniffSheet = false
+                                grabCurrentPage()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = BrowserSnifferHelper.grabButtonLabel(addressText),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = addressText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "Grab Page",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+
+                if (sniffedLinks.isEmpty() && !isCurrentPageGrabbable) {
                     Text(
-                        text = "Browse YouTube Shorts, TikTok, Instagram, Facebook, Mega, or GoFile. Tap Grab above for reels/videos, or pick detected streams here.",
+                        text = "Search on DuckDuckGo or open any media/file page. Direct downloads open automatically, and detected videos/files appear here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 28.dp)
                     )
-                } else {
-                    LazyColumn(modifier = Modifier.height(340.dp)) {
+                } else if (sniffedLinks.isNotEmpty()) {
+                    LazyColumn(modifier = Modifier.height(320.dp)) {
                         items(sniffedLinks, key = { it.url }) { item ->
                             ListItem(
                                 headlineContent = {
@@ -566,6 +942,8 @@ fun BrowserSnifferScreen(
                             )
                         }
                     }
+                } else {
+                    Spacer(Modifier.height(20.dp))
                 }
             }
         }

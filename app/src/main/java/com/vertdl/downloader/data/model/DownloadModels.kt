@@ -7,6 +7,7 @@ enum class SourceType {
     DIRECT,
     GOFILE,
     MEGA,
+    PIXELDRAIN,
     HLS,
     DASH,
     FTP,

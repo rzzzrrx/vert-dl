@@ -2,6 +2,7 @@ package com.vertdl.downloader.engine
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -86,7 +87,8 @@ data class StandaloneConversionState(
     val progress: Float = 0f,
     val statusText: String = "",
     val outputFilePath: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val pendingDeleteIntentSender: IntentSender? = null
 )
 
 class DownloadOrchestrator(
@@ -723,7 +725,9 @@ class DownloadOrchestrator(
         format: AudioFormat,
         bitrateKbps: Int,
         deleteOriginal: Boolean,
-        knownProbeInfo: MediaProbeInfo? = null
+        knownProbeInfo: MediaProbeInfo? = null,
+        sourceUri: Uri? = null,
+        isTempInputCopy: Boolean = false
     ) {
         scope.launch {
             val inputFile = File(inputPath)
@@ -737,6 +741,8 @@ class DownloadOrchestrator(
 
             val baseName = inputFile.nameWithoutExtension
             val outputDir = MediaStoreHelper.getAppAudioDir(context)
+            // Always handle original deletion AFTER the converted audio is safely published,
+            // so SAF / MediaStore files in external folders are deleted via ContentResolver/SAF.
             val result = ffmpegConverter.convertToAudio(
                 AudioConversionRequest(
                     inputPath = inputPath,
@@ -744,7 +750,7 @@ class DownloadOrchestrator(
                     outputBaseName = baseName,
                     format = format,
                     bitrateKbps = bitrateKbps,
-                    deleteOriginalVideo = deleteOriginal,
+                    deleteOriginalVideo = false,
                     knownProbeInfo = knownProbeInfo
                 )
             ) { pct, msg ->
@@ -771,14 +777,41 @@ class DownloadOrchestrator(
                 } else {
                     outFile.absolutePath
                 }
+
+                if (isTempInputCopy && inputFile.exists()) {
+                    runCatching { inputFile.delete() }
+                }
+
+                var finalStatus = "Saved ${outFile.name}"
+                var pendingSender: IntentSender? = null
+                if (deleteOriginal) {
+                    val originalDiskFile = if (isTempInputCopy) null else inputFile
+                    when (val delResult = MediaStoreHelper.deleteOriginalMedia(context, originalDiskFile, sourceUri)) {
+                        is MediaStoreHelper.DeleteMediaResult.Deleted -> {
+                            finalStatus = "Saved ${outFile.name} • Original deleted"
+                        }
+                        is MediaStoreHelper.DeleteMediaResult.RequiresUserConfirmation -> {
+                            finalStatus = "Saved ${outFile.name} • Confirm deleting original..."
+                            pendingSender = delResult.intentSender
+                        }
+                        is MediaStoreHelper.DeleteMediaResult.Failed -> {
+                            finalStatus = "Saved ${outFile.name} • Could not delete original (${delResult.reason})"
+                        }
+                    }
+                }
+
                 _standaloneConversion.value = StandaloneConversionState(
                     isRunning = false,
                     inputFileName = inputFile.name,
                     progress = 1f,
-                    statusText = "Saved ${outFile.name}",
-                    outputFilePath = finalDisplayPath
+                    statusText = finalStatus,
+                    outputFilePath = finalDisplayPath,
+                    pendingDeleteIntentSender = pendingSender
                 )
             }.onFailure { err ->
+                if (isTempInputCopy && inputFile.exists()) {
+                    runCatching { inputFile.delete() }
+                }
                 _standaloneConversion.value = StandaloneConversionState(
                     isRunning = false,
                     inputFileName = inputFile.name,
@@ -787,6 +820,20 @@ class DownloadOrchestrator(
                     error = err.message ?: "FFmpeg conversion error"
                 )
             }
+        }
+    }
+
+    fun onStandaloneDeleteConfirmationResult(approved: Boolean) {
+        _standaloneConversion.update { current ->
+            val baseStatus = current.statusText.substringBefore(" • ")
+            current.copy(
+                pendingDeleteIntentSender = null,
+                statusText = if (approved) {
+                    "$baseStatus • Original deleted"
+                } else {
+                    "$baseStatus • Original kept"
+                }
+            )
         }
     }
 
@@ -1035,7 +1082,7 @@ class DownloadOrchestrator(
                         )
                     )
                 }
-                SourceType.DIRECT, SourceType.GOFILE, SourceType.MEGA -> {
+                SourceType.DIRECT, SourceType.GOFILE, SourceType.MEGA, SourceType.PIXELDRAIN -> {
                     downloadEngine.download(
                         directUrl = currentTask.resolvedUrl!!,
                         headers = headers,
@@ -1269,8 +1316,15 @@ class DownloadOrchestrator(
             }.getOrDefault(emptyList())
             val updatedUris = LinkedHashSet<String>()
             if (task.deleteVideoAfterConvert && !deferredPrimaryVideoExport) {
+                var deletedAnyExport = false
                 existingUris.forEach { uriString ->
-                    runCatching { MediaStoreHelper.deleteExportedUri(context, uriString) }
+                    val removed = runCatching { MediaStoreHelper.deleteExportedUri(context, uriString) }
+                        .getOrDefault(false)
+                    if (removed) deletedAnyExport = true
+                }
+                if (!deletedAnyExport && !deleteTempInputAfterConvert && videoFile.exists()) {
+                    val firstUri = existingUris.firstOrNull()?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                    runCatching { MediaStoreHelper.deleteOriginalMedia(context, videoFile, firstUri) }
                 }
             } else {
                 updatedUris.addAll(existingUris)

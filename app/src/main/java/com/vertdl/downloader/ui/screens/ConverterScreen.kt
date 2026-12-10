@@ -1,7 +1,10 @@
 package com.vertdl.downloader.ui.screens
 
+import android.app.Activity
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -38,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,18 +66,41 @@ fun ConverterScreen(
     conversionProgress: StandaloneConversionState,
     downloadedTasks: List<DownloadTaskEntity>,
     onPickUri: (Uri) -> Unit,
-    onPickExistingFile: (path: String, name: String) -> Unit,
+    onPickExistingFile: (path: String, name: String, sourceUri: Uri?) -> Unit,
     onFormatChange: (AudioFormat) -> Unit,
     onBitrateChange: (Int) -> Unit,
     onDeleteOriginalChange: (Boolean) -> Unit,
-    onStartConversion: () -> Unit
+    onStartConversion: () -> Unit,
+    onDeleteConfirmationResult: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val vertColors = LocalVertDlColors.current
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) onPickUri(uri)
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            onPickUri(uri)
+        }
+    }
+    val deleteConfirmLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        onDeleteConfirmationResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(conversionProgress.pendingDeleteIntentSender) {
+        val sender = conversionProgress.pendingDeleteIntentSender ?: return@LaunchedEffect
+        runCatching {
+            deleteConfirmLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        }.onFailure {
+            onDeleteConfirmationResult(false)
+        }
     }
 
     val downloadedVideos = downloadedTasks.filter { task ->
@@ -166,10 +193,11 @@ fun ConverterScreen(
                                     selected = (hasDirectPath && converterState.selectedFilePath == task.outputFilePath) ||
                                         converterState.selectedFileName == task.fileName,
                                     onClick = {
+                                        val parsedUri = firstUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
                                         if (hasDirectPath) {
-                                            onPickExistingFile(task.outputFilePath, task.fileName)
-                                        } else if (firstUri != null) {
-                                            onPickUri(Uri.parse(firstUri))
+                                            onPickExistingFile(task.outputFilePath, task.fileName, parsedUri)
+                                        } else if (parsedUri != null) {
+                                            onPickUri(parsedUri)
                                         }
                                     },
                                     label = {

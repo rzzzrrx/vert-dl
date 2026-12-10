@@ -125,7 +125,6 @@ object AdBlocker {
         (function() {
             if (window.__vertDlAdBlockInjected) return;
             window.__vertDlAdBlockInjected = true;
-            window.open = function() { return null; };
             var style = document.createElement('style');
             style.textContent = [
                 'ins.adsbygoogle',
