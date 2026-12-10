@@ -107,7 +107,7 @@ jobs:
           RECENT_COMMITS=$(git log -n 10 --pretty=format:'- %s (`%h`)')
 
           {
-            echo "Built-in FFmpeg + segmented download engine (YouTube, Shorts, TikTok, Instagram, Facebook, Bilibili, Mega.nz & GoFile.io). Install \`vert-dl-release.apk\` directly on Android."
+            echo "Built-in FFmpeg + segmented download engine (YouTube, Shorts, TikTok, Instagram, Facebook, Bilibili, Pixeldrain, Mega.nz & GoFile.io). Install \`vert-dl-release.apk\` directly on Android."
             echo ""
             echo "## Changelog (build ${{ github.run_number }})"
             echo ""
@@ -121,8 +121,15 @@ jobs:
             echo "$RECENT_COMMITS"
           } > /tmp/release-notes.md
 
-          gh release delete "$TAG" --yes || true
-          gh release create "$TAG" dist/vert-dl-release.apk dist/vert-dl-debug.apk \
-            --target "${{ github.sha }}" \
-            --title "vert-dl $TAG (build ${{ github.run_number }})" \
-            --notes-file /tmp/release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "vert-dl $TAG (build ${{ github.run_number }})" \
+              --notes-file /tmp/release-notes.md
+            gh release upload "$TAG" dist/vert-dl-release.apk dist/vert-dl-debug.apk --clobber
+          else
+            gh release create "$TAG" dist/vert-dl-release.apk dist/vert-dl-debug.apk \
+              --target "${{ github.sha }}" \
+              --title "vert-dl $TAG (build ${{ github.run_number }})" \
+              --notes-file /tmp/release-notes.md
+          fi
