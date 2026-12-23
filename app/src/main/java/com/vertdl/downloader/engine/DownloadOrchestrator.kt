@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentSender
 import android.net.Uri
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.vertdl.downloader.data.db.DownloadDao
 import com.vertdl.downloader.data.db.DownloadTaskEntity
@@ -41,11 +42,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,6 +68,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -109,6 +115,11 @@ class DownloadOrchestrator(
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val queueMutex = Mutex()
 
+    /** Serializes duplicate checks and output path selection so parallel enqueues never share a file. */
+    private val enqueueMutex = Mutex()
+    private val processStartedAtMs = System.currentTimeMillis()
+    private val startupRecovery: Job
+
     private val _standaloneConversion = MutableStateFlow(StandaloneConversionState())
     val standaloneConversion: StateFlow<StandaloneConversionState> = _standaloneConversion.asStateFlow()
 
@@ -135,7 +146,41 @@ class DownloadOrchestrator(
     }
 
     init {
-        scope.launch { cleanupOrphanedStagingDirs() }
+        startupRecovery = scope.launch { recoverInterruptedTasks() }
+        scope.launch {
+            cleanupOrphanedStagingDirs()
+            runCatching { MediaStoreHelper.deleteAbandonedExports(context, processStartedAtMs) }
+        }
+    }
+
+    /**
+     * Tasks still marked as running at startup lost their worker when the previous process died.
+     * Parks them so they can be resumed, or completes them if their file was already exported.
+     */
+    internal suspend fun recoverInterruptedTasks() {
+        runCatching {
+            dao.getByStatuses(RUNNING_STATUSES)
+                .filter { it.status in RUNNING_STATUSES && !activeJobs.containsKey(it.id) }
+                .forEach { task ->
+                    val alreadyExported = MediaStoreHelper.parseExportedUris(task.exportedUrisJson).isNotEmpty()
+                    dao.update(
+                        if (alreadyExported) {
+                            task.copy(
+                                status = DownloadStatus.COMPLETED,
+                                speedBytesPerSec = 0L,
+                                conversionMessage = if (task.status == DownloadStatus.CONVERTING) {
+                                    "Conversion interrupted"
+                                } else {
+                                    task.conversionMessage
+                                },
+                                completedAt = task.completedAt ?: System.currentTimeMillis()
+                            )
+                        } else {
+                            task.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L)
+                        }
+                    )
+                }
+        }
     }
 
     suspend fun detectAutoProxy(): ProxyDetectionResult = withContext(Dispatchers.IO) {
@@ -221,6 +266,7 @@ class DownloadOrchestrator(
 
     fun enqueueFromOptions(options: EnqueueOptions) {
         scope.launch {
+            startupRecovery.join()
             val settings = settingsRepository.settings.first()
             enqueueSingleOptions(options, settings)
             if (!options.startPaused) {
@@ -235,6 +281,7 @@ class DownloadOrchestrator(
         val uniqueUrls = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (uniqueUrls.isEmpty()) return
         scope.launch {
+            startupRecovery.join()
             val settings = settingsRepository.settings.first()
             val semaphore = Semaphore(3)
             coroutineScope {
@@ -257,7 +304,7 @@ class DownloadOrchestrator(
         }
     }
 
-    private suspend fun enqueueSingleOptions(options: EnqueueOptions, settings: AppSettings) {
+    internal suspend fun enqueueSingleOptions(options: EnqueueOptions, settings: AppSettings) {
         val taskId = UUID.randomUUID().toString()
         val trimmedUrl = BatchUrlParser.extractShareUrlOrKeep(options.url).trim()
         val detectedSource = linkResolver.detectSourceType(trimmedUrl)
@@ -301,74 +348,96 @@ class DownloadOrchestrator(
                 proxyConfig = effectiveProxy
             )
 
-            // First resolved file reuses placeholder ID; additional GoFile folder items spawn queued tasks
-            resolvedList.forEachIndexed { idx, media ->
-                val id = if (idx == 0) taskId else UUID.randomUUID().toString()
-                if (media.sourceType == SourceType.YTDLP) {
-                    upsertYtDlpTask(
-                        taskId = id,
-                        rawUrl = media.originalUrl,
-                        options = if (idx == 0) options else options.copy(customFileName = null)
-                    )
-                    return@forEachIndexed
+            enqueueMutex.withLock {
+                // The task may have been removed, paused, or resumed by the user while it was resolving
+                val placeholderRow = dao.getById(taskId) ?: return
+                if (activeJobs.containsKey(taskId) ||
+                    (placeholderRow.status != DownloadStatus.RESOLVING && placeholderRow.status != DownloadStatus.PAUSED)
+                ) {
+                    return
                 }
-                val preferredName = if (idx == 0 && !options.customFileName.isNullOrBlank()) {
-                    LinkResolver.sanitizeFileName(options.customFileName)
-                } else {
-                    media.fileName
-                }
-                val category = LinkResolver.classifyCategory(preferredName, media.mimeType)
-                val outputFile = uniqueFile(
-                    MediaStoreHelper.getAppDownloadDir(
-                        context = context,
-                        category = category,
-                        forcePrivate = !options.protocolConfig.customFolderUri.isNullOrBlank()
-                    ),
-                    preferredName
-                )
-                val shouldAutoConvert = options.autoConvertToAudio &&
-                    LinkResolver.isLikelyVideoFile(outputFile.name, media.mimeType)
+                val startPaused = options.startPaused || placeholderRow.status == DownloadStatus.PAUSED
+                val unfinishedTasks = dao.getByStatuses(UNFINISHED_STATUSES).filter { it.id != taskId }
 
-                val resolvedDirect = if (idx == 0 && !options.selectedQualityUrl.isNullOrBlank()) {
-                    options.selectedQualityUrl
-                } else {
-                    media.directUrl
-                }
-                val selectedQualitySize = if (idx == 0 && !options.protocolConfig.selectedQualityId.isNullOrBlank()) {
-                    media.availableQualities
-                        .firstOrNull { it.id == options.protocolConfig.selectedQualityId }
-                        ?.estimatedSizeBytes
-                        ?.takeIf { it > 0L }
-                } else {
-                    null
-                }
-
-                val entity = DownloadTaskEntity(
-                    id = id,
-                    originalUrl = media.originalUrl,
-                    resolvedUrl = resolvedDirect,
-                    headersJson = json.encodeToString(media.headers),
-                    fileName = outputFile.name,
-                    mimeType = media.mimeType,
-                    sourceType = media.sourceType,
-                    totalBytes = selectedQualitySize ?: media.totalBytes,
-                    supportsRange = media.supportsRange,
-                    threadCount = options.threadCount,
-                    status = if (options.startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
-                    outputFilePath = outputFile.absolutePath,
-                    megaKeyHex = media.megaKeyHex,
-                    megaNonceHex = media.megaNonceHex,
-                    autoConvertToAudio = shouldAutoConvert,
-                    audioFormat = options.audioFormat,
-                    audioBitrateKbps = options.audioBitrateKbps,
-                    deleteVideoAfterConvert = options.deleteVideoAfterConvert,
-                    protocolMetadataJson = json.encodeToString(
-                        options.protocolConfig.copy(isLiveStream = media.isLiveStream)
+                // First resolved file reuses placeholder ID; additional GoFile folder items spawn queued tasks
+                resolvedList.forEachIndexed { idx, media ->
+                    val id = if (idx == 0) taskId else UUID.randomUUID().toString()
+                    if (media.sourceType == SourceType.YTDLP) {
+                        upsertYtDlpTask(
+                            taskId = id,
+                            rawUrl = media.originalUrl,
+                            options = if (idx == 0) options else options.copy(customFileName = null)
+                        )
+                        return@forEachIndexed
+                    }
+                    val duplicate = unfinishedTasks.firstOrNull { isSameDownload(it, media) }
+                    if (duplicate != null) {
+                        if (idx == 0) dao.deleteById(taskId)
+                        if (duplicate.status == DownloadStatus.PAUSED && !startPaused) {
+                            dao.update(duplicate.copy(status = DownloadStatus.QUEUED, errorMessage = null))
+                        }
+                        showToast("Already in your downloads: ${duplicate.fileName}")
+                        return@forEachIndexed
+                    }
+                    val preferredName = if (idx == 0 && !options.customFileName.isNullOrBlank()) {
+                        LinkResolver.sanitizeFileName(options.customFileName)
+                    } else {
+                        media.fileName
+                    }
+                    val category = LinkResolver.classifyCategory(preferredName, media.mimeType)
+                    val outputFile = reserveOutputFile(
+                        MediaStoreHelper.getAppDownloadDir(
+                            context = context,
+                            category = category,
+                            forcePrivate = !options.protocolConfig.customFolderUri.isNullOrBlank()
+                        ),
+                        preferredName
                     )
-                )
-                dao.upsert(entity)
+                    val shouldAutoConvert = options.autoConvertToAudio &&
+                        LinkResolver.isLikelyVideoFile(outputFile.name, media.mimeType)
+
+                    val resolvedDirect = if (idx == 0 && !options.selectedQualityUrl.isNullOrBlank()) {
+                        options.selectedQualityUrl
+                    } else {
+                        media.directUrl
+                    }
+                    val selectedQualitySize = if (idx == 0 && !options.protocolConfig.selectedQualityId.isNullOrBlank()) {
+                        media.availableQualities
+                            .firstOrNull { it.id == options.protocolConfig.selectedQualityId }
+                            ?.estimatedSizeBytes
+                            ?.takeIf { it > 0L }
+                    } else {
+                        null
+                    }
+
+                    val entity = DownloadTaskEntity(
+                        id = id,
+                        originalUrl = media.originalUrl,
+                        resolvedUrl = resolvedDirect,
+                        headersJson = json.encodeToString(media.headers),
+                        fileName = outputFile.name,
+                        mimeType = media.mimeType,
+                        sourceType = media.sourceType,
+                        totalBytes = selectedQualitySize ?: media.totalBytes,
+                        supportsRange = media.supportsRange,
+                        threadCount = options.threadCount,
+                        status = if (startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
+                        outputFilePath = outputFile.absolutePath,
+                        megaKeyHex = media.megaKeyHex,
+                        megaNonceHex = media.megaNonceHex,
+                        autoConvertToAudio = shouldAutoConvert,
+                        audioFormat = options.audioFormat,
+                        audioBitrateKbps = options.audioBitrateKbps,
+                        deleteVideoAfterConvert = options.deleteVideoAfterConvert,
+                        protocolMetadataJson = json.encodeToString(
+                            options.protocolConfig.copy(isLiveStream = media.isLiveStream)
+                        )
+                    )
+                    dao.upsert(entity)
+                }
             }
         } catch (e: Exception) {
+            if (dao.getById(taskId) == null) return
             val failedTask = placeholder.copy(
                 status = DownloadStatus.FAILED,
                 errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
@@ -377,6 +446,12 @@ class DownloadOrchestrator(
             notifyTaskFinished(failedTask)
         }
     }
+
+    private fun isSameDownload(task: DownloadTaskEntity, media: ResolvedMedia): Boolean =
+        media.sourceType in FILE_SOURCE_TYPES &&
+            task.sourceType == media.sourceType &&
+            task.originalUrl == media.originalUrl &&
+            task.totalBytes == media.totalBytes
 
     fun pauseDownload(taskId: String) {
         scope.launch {
@@ -400,13 +475,14 @@ class DownloadOrchestrator(
 
     fun resumeDownload(taskId: String) {
         scope.launch {
+            startupRecovery.join()
             val task = dao.getById(taskId) ?: return@launch
             if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.FAILED) {
                 val err = task.errorMessage.orEmpty()
-                val shouldRefreshLink = task.sourceType != SourceType.DIRECT &&
-                    (err.contains("expired", ignoreCase = true) ||
-                        err.contains("HTTP 403") ||
-                        err.contains("HTTP 410"))
+                val shouldRefreshLink = err.contains("expired", ignoreCase = true) ||
+                    err.contains("HTTP 401") ||
+                    err.contains("HTTP 403") ||
+                    err.contains("HTTP 410")
                 dao.update(
                     task.copy(
                         status = DownloadStatus.QUEUED,
@@ -414,6 +490,10 @@ class DownloadOrchestrator(
                         errorMessage = null
                     )
                 )
+                ensureForegroundServiceRunning()
+                scheduleNextQueuedTasks()
+            } else if (task.status == DownloadStatus.QUEUED) {
+                // Left in the queue by a previous app session, or waiting for a free slot
                 ensureForegroundServiceRunning()
                 scheduleNextQueuedTasks()
             }
@@ -434,6 +514,7 @@ class DownloadOrchestrator(
         scope.launch {
             val trimmedUrl = BatchUrlParser.extractShareUrlOrKeep(newUrl).trim()
             if (trimmedUrl.isBlank()) return@launch
+            startupRecovery.join()
 
             activeJobs.remove(taskId)?.cancelAndJoin()
             val existing = dao.getById(taskId) ?: return@launch
@@ -526,7 +607,10 @@ class DownloadOrchestrator(
                 }
                 val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
                 val targetPath = existing.outputFilePath.ifBlank {
-                    uniqueFile(MediaStoreHelper.getAppDownloadDir(context, category), resolved.fileName).absolutePath
+                    reserveOutputFile(
+                        MediaStoreHelper.getAppDownloadDir(context, category),
+                        resolved.fileName
+                    ).absolutePath
                 }
                 val resolvedName = if (existing.outputFilePath.isNotBlank()) {
                     existing.fileName
@@ -571,11 +655,14 @@ class DownloadOrchestrator(
     }
 
     internal suspend fun cancelAndDeleteNow(taskId: String, deleteFiles: Boolean = false) {
+        val wasUnfinished = dao.getById(taskId)?.let { it.status != DownloadStatus.COMPLETED } == true
         ytDlpEngine?.destroyTaskProcess(taskId)
         activeJobs.remove(taskId)?.cancelAndJoin()
         val task = dao.getById(taskId)
         if (task != null) {
-            cleanupTaskFiles(task, deleteFiles)
+            // A canceled download may finish exporting before its job stops; discard that file too
+            val finishedWhileCanceling = wasUnfinished && task.status == DownloadStatus.COMPLETED
+            cleanupTaskFiles(task, deleteFiles || finishedWhileCanceling)
             dao.deleteById(taskId)
         } else {
             runCatching { ytDlpStagingDir(taskId).deleteRecursively() }
@@ -842,7 +929,8 @@ class DownloadOrchestrator(
             runCatching {
                 val finished = dao.getByStatuses(FINISHED_STATUSES)
                 finished.forEach { task ->
-                    ytDlpStagingDir(task.id).deleteRecursively()
+                    // Also removes partial files of failed downloads, which nothing could reach anymore
+                    cleanupTaskFiles(task, deleteCompletedFiles = false)
                 }
             }
             dao.clearFinished()
@@ -881,49 +969,28 @@ class DownloadOrchestrator(
         var lastDbFlushMs = 0L
 
         try {
-            // Re-resolve Mega/GoFile URL if resuming after a long pause where CDN URL may have expired
+            if (completeIfAlreadyExported(initialTask)) return
+
             var currentTask = initialTask
             val protocolConfig = runCatching {
                 json.decodeFromString<ProtocolDownloadConfig>(currentTask.protocolMetadataJson)
             }.getOrDefault(ProtocolDownloadConfig())
             val (effectiveProxy, clientOverride) = resolveTaskNetwork(settings, protocolConfig)
 
+            val refreshLink: suspend (DownloadTaskEntity) -> DownloadTaskEntity = { task ->
+                resolveTaskLink(
+                    task = task,
+                    userAgent = settings.userAgent,
+                    clientOverride = clientOverride,
+                    proxyConfig = effectiveProxy,
+                    forcePrivateStaging = !protocolConfig.customFolderUri.isNullOrBlank()
+                )
+            }
+
+            // The link is cleared when it may have expired, e.g. when retrying after HTTP 403
             if (currentTask.sourceType != SourceType.YTDLP && currentTask.resolvedUrl.isNullOrBlank()) {
                 dao.update(currentTask.copy(status = DownloadStatus.RESOLVING))
-                val savedHeaders = runCatching {
-                    json.decodeFromString<Map<String, String>>(currentTask.headersJson)
-                }.getOrDefault(emptyMap())
-                val resolvedList = linkResolver.resolve(
-                    url = currentTask.originalUrl,
-                    customHeaders = savedHeaders,
-                    userAgent = settings.userAgent,
-                    httpClientOverride = clientOverride,
-                    proxyConfig = effectiveProxy
-                )
-                val resolved = resolvedList.firstOrNull {
-                    currentTask.fileName.isNotBlank() && it.fileName.equals(currentTask.fileName, ignoreCase = true)
-                } ?: resolvedList.first()
-                val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
-                // Preserve existing partial file path if resuming from saved chunks
-                val outFile = if (currentTask.outputFilePath.isNotBlank()) {
-                    File(currentTask.outputFilePath).also { it.parentFile?.mkdirs() }
-                } else {
-                    uniqueFile(
-                        MediaStoreHelper.getAppDownloadDir(context, category),
-                        resolved.fileName
-                    )
-                }
-                currentTask = currentTask.copy(
-                    resolvedUrl = resolved.directUrl,
-                    headersJson = json.encodeToString(resolved.headers),
-                    fileName = outFile.name,
-                    mimeType = resolved.mimeType,
-                    totalBytes = if (currentTask.totalBytes > 0L) currentTask.totalBytes else resolved.totalBytes,
-                    supportsRange = resolved.supportsRange,
-                    outputFilePath = outFile.absolutePath,
-                    megaKeyHex = resolved.megaKeyHex,
-                    megaNonceHex = resolved.megaNonceHex
-                )
+                currentTask = refreshLink(currentTask)
             }
 
             val initialRunStatus = if (currentTask.sourceType == SourceType.YTDLP) {
@@ -936,10 +1003,6 @@ class DownloadOrchestrator(
             val headers = runCatching {
                 json.decodeFromString<Map<String, String>>(currentTask.headersJson)
             }.getOrDefault(emptyMap())
-
-            val existingChunks = runCatching {
-                json.decodeFromString<List<ChunkSegment>>(currentTask.chunksJson)
-            }.getOrDefault(emptyList())
 
             var targetFile = File(currentTask.outputFilePath)
             val extraExportEntries = mutableListOf<Pair<File, DownloadCategory>>()
@@ -1001,100 +1064,113 @@ class DownloadOrchestrator(
                 SourceType.YTDLP -> {
                     val yt = ytDlpEngine ?: throw IllegalStateException("yt-dlp engine not initialized")
                     val stagingDir = ytDlpStagingDir(taskId)
-                    val customName = currentTask.fileName.takeUnless {
-                        it == YtDlpEngine.placeholderTitleForUrl(currentTask.originalUrl)
-                    }
-                    val ytResult = yt.download(
-                        taskId = taskId,
-                        originalUrl = currentTask.originalUrl,
-                        stagingDir = stagingDir,
-                        customFileName = customName,
-                        threadCount = currentTask.threadCount,
-                        selectedQualityId = protocolConfig.selectedQualityId,
-                        downloadSubtitles = protocolConfig.downloadSubtitles,
-                        downloadPlaylist = protocolConfig.downloadPlaylist,
-                        speedLimitKbPerSec = settings.speedLimitKbPerSec,
-                        proxyUrl = effectiveProxy.toProxyUrl(),
-                        knownTotalBytes = currentTask.totalBytes,
-                        httpClientOverride = clientOverride,
-                        customHeaders = headers,
-                        onTitleDiscovered = { discoveredName ->
-                            val row = dao.getById(taskId) ?: currentTask
-                            dao.update(row.copy(fileName = discoveredName))
-                        },
-                        onDownloadStarted = {
-                            val row = dao.getById(taskId) ?: currentTask
-                            if (row.status == DownloadStatus.RESOLVING) {
-                                dao.update(row.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null))
-                            }
-                        },
-                        onProgress = onProgressSnapshot
-                    )
-
-                    val forcePrivate = !protocolConfig.customFolderUri.isNullOrBlank()
-                    val filesToMove = if (protocolConfig.downloadPlaylist) {
-                        ytResult.mediaFiles
+                    val finishedFile = currentTask.outputFilePath.takeIf { it.isNotBlank() }?.let(::File)
+                    if (finishedFile != null && finishedFile.exists()) {
+                        // Downloaded earlier, but stopped before it could be saved to the download folder
+                        targetFile = finishedFile
+                        runCatching {
+                            json.decodeFromString<List<String>>(currentTask.additionalOutputPathsJson)
+                        }.getOrDefault(emptyList()).map(::File).filter { it.exists() }.forEach { extra ->
+                            val extraMime = LinkResolver.guessMimeFromFileName(extra.name)
+                            extraExportEntries.add(extra to LinkResolver.classifyCategory(extra.name, extraMime))
+                        }
                     } else {
-                        listOf(ytResult.primaryFile)
-                    }
-                    val movedMediaFiles = filesToMove.map { srcFile ->
-                        val guessedMime = LinkResolver.guessMimeFromFileName(srcFile.name)
-                        val fileCat = LinkResolver.classifyCategory(srcFile.name, guessedMime)
-                        val destDir = MediaStoreHelper.getAppDownloadDir(
-                            context = context,
-                            category = fileCat,
-                            forcePrivate = forcePrivate
+                        val customName = currentTask.fileName.takeUnless {
+                            it == YtDlpEngine.placeholderTitleForUrl(currentTask.originalUrl)
+                        }
+                        val ytResult = yt.download(
+                            taskId = taskId,
+                            originalUrl = currentTask.originalUrl,
+                            stagingDir = stagingDir,
+                            customFileName = customName,
+                            threadCount = currentTask.threadCount,
+                            selectedQualityId = protocolConfig.selectedQualityId,
+                            downloadSubtitles = protocolConfig.downloadSubtitles,
+                            downloadPlaylist = protocolConfig.downloadPlaylist,
+                            speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                            proxyUrl = effectiveProxy.toProxyUrl(),
+                            knownTotalBytes = currentTask.totalBytes,
+                            httpClientOverride = clientOverride,
+                            customHeaders = headers,
+                            onTitleDiscovered = { discoveredName ->
+                                val row = dao.getById(taskId) ?: currentTask
+                                dao.update(row.copy(fileName = discoveredName))
+                            },
+                            onDownloadStarted = {
+                                val row = dao.getById(taskId) ?: currentTask
+                                if (row.status == DownloadStatus.RESOLVING) {
+                                    dao.update(row.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null))
+                                }
+                            },
+                            onProgress = onProgressSnapshot
                         )
-                        val destFile = uniqueFile(destDir, srcFile.name)
-                        moveOrCopyFile(srcFile, destFile)
-                        destFile
-                    }
-                    val primaryMoved = movedMediaFiles.maxByOrNull { it.length() }
-                        ?: throw IllegalStateException("No finalized media file produced by yt-dlp")
-                    targetFile = primaryMoved
-                    val primaryMime = LinkResolver.guessMimeFromFileName(primaryMoved.name) ?: "video/mp4"
-                    val primaryCategory = LinkResolver.classifyCategory(primaryMoved.name, primaryMime)
-                    movedMediaFiles
-                        .filter { it.absolutePath != primaryMoved.absolutePath }
-                        .forEach { extraMedia ->
-                            val extraMime = LinkResolver.guessMimeFromFileName(extraMedia.name)
-                            extraExportEntries.add(
-                                extraMedia to LinkResolver.classifyCategory(extraMedia.name, extraMime)
+
+                        val forcePrivate = !protocolConfig.customFolderUri.isNullOrBlank()
+                        val filesToMove = if (protocolConfig.downloadPlaylist) {
+                            ytResult.mediaFiles
+                        } else {
+                            listOf(ytResult.primaryFile)
+                        }
+                        val movedMediaFiles = filesToMove.map { srcFile ->
+                            val guessedMime = LinkResolver.guessMimeFromFileName(srcFile.name)
+                            val fileCat = LinkResolver.classifyCategory(srcFile.name, guessedMime)
+                            val destDir = MediaStoreHelper.getAppDownloadDir(
+                                context = context,
+                                category = fileCat,
+                                forcePrivate = forcePrivate
                             )
+                            val destFile = reserveOutputFile(destDir, srcFile.name)
+                            moveOrCopyFile(srcFile, destFile)
+                            destFile
                         }
+                        val primaryMoved = movedMediaFiles.maxByOrNull { it.length() }
+                            ?: throw IllegalStateException("No finalized media file produced by yt-dlp")
+                        targetFile = primaryMoved
+                        val primaryMime = LinkResolver.guessMimeFromFileName(primaryMoved.name) ?: "video/mp4"
+                        val primaryCategory = LinkResolver.classifyCategory(primaryMoved.name, primaryMime)
+                        movedMediaFiles
+                            .filter { it.absolutePath != primaryMoved.absolutePath }
+                            .forEach { extraMedia ->
+                                val extraMime = LinkResolver.guessMimeFromFileName(extraMedia.name)
+                                extraExportEntries.add(
+                                    extraMedia to LinkResolver.classifyCategory(extraMedia.name, extraMime)
+                                )
+                            }
 
-                    val primaryParent = primaryMoved.parentFile
-                    if (primaryParent != null) {
-                        ytResult.subtitleFiles.forEach { subSrc ->
-                            val subDest = uniqueFile(primaryParent, subSrc.name)
-                            moveOrCopyFile(subSrc, subDest)
-                            extraExportEntries.add(subDest to primaryCategory)
+                        val primaryParent = primaryMoved.parentFile
+                        if (primaryParent != null) {
+                            ytResult.subtitleFiles.forEach { subSrc ->
+                                val subDest = uniqueFile(primaryParent, subSrc.name)
+                                moveOrCopyFile(subSrc, subDest)
+                                extraExportEntries.add(subDest to primaryCategory)
+                            }
                         }
-                    }
-                    stagingDir.deleteRecursively()
+                        stagingDir.deleteRecursively()
 
-                    val latestBeforeExport = dao.getById(taskId) ?: currentTask
-                    dao.update(
-                        latestBeforeExport.copy(
-                            fileName = primaryMoved.name,
-                            mimeType = primaryMime,
-                            outputFilePath = primaryMoved.absolutePath
+                        val latestBeforeExport = dao.getById(taskId) ?: currentTask
+                        dao.update(
+                            latestBeforeExport.copy(
+                                fileName = primaryMoved.name,
+                                mimeType = primaryMime,
+                                outputFilePath = primaryMoved.absolutePath,
+                                additionalOutputPathsJson = json.encodeToString(
+                                    extraExportEntries.map { (extraFile, _) -> extraFile.absolutePath }
+                                )
+                            )
                         )
-                    )
+                    }
                 }
-                SourceType.DIRECT, SourceType.GOFILE, SourceType.MEGA, SourceType.PIXELDRAIN -> {
-                    downloadEngine.download(
-                        directUrl = currentTask.resolvedUrl!!,
-                        headers = headers,
-                        outputFile = targetFile,
-                        totalBytes = currentTask.totalBytes,
-                        supportsRange = currentTask.supportsRange,
-                        threadCount = currentTask.threadCount,
-                        existingChunks = existingChunks,
-                        megaKeyHex = currentTask.megaKeyHex,
-                        megaNonceHex = currentTask.megaNonceHex,
+                SourceType.DIRECT,
+                SourceType.GOFILE,
+                SourceType.MEGA,
+                SourceType.PIXELDRAIN,
+                SourceType.GDRIVE -> {
+                    downloadFileRefreshingLink(
+                        startTask = currentTask,
+                        targetFile = targetFile,
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
-                        httpClientOverride = clientOverride,
+                        clientOverride = clientOverride,
+                        refreshLink = refreshLink,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -1110,10 +1186,14 @@ class DownloadOrchestrator(
                 )
                 if (!verification.matched) {
                     val latestFailed = dao.getById(taskId) ?: currentTask
+                    // Start over on Retry: resuming would only verify the same bad file again
+                    runCatching { targetFile.delete() }
                     finishTaskWithStatus(
                         latestFailed.copy(
                             status = DownloadStatus.FAILED,
                             speedBytesPerSec = 0L,
+                            downloadedBytes = 0L,
+                            chunksJson = "[]",
                             errorMessage = "Hash mismatch (${verification.algorithm.label}): " +
                                 "expected ${verification.expected}, got ${verification.actual}.\n" +
                                 "Next: Tap Delete or Retry to re-download from a clean source."
@@ -1168,40 +1248,70 @@ class DownloadOrchestrator(
             }
 
             var updatedPrimaryOutputPath = latest.outputFilePath
-            exportEntries.forEach { (fileToExport, exportCategory) ->
-                val exportedUri = exportSingleFile(
-                    fileToExport = fileToExport,
-                    exportCategory = exportCategory,
-                    fallbackMime = latest.mimeType,
-                    customFolderUri = customFolderUri
-                )
-                if (exportedUri != null) {
-                    persistedExportUris.add(exportedUri)
-                    // When exported via MediaStore/SAF content:// URI and not needed for pending
-                    // auto-conversion, remove the internal staging copy so only 1 file exists on device.
-                    val isContentExport = exportedUri.startsWith("content://", ignoreCase = true)
-                    val isPrimaryNeededForConvert = willAutoConvert &&
-                        fileToExport.absolutePath == targetFile.absolutePath
-                    if (isContentExport && !isPrimaryNeededForConvert &&
-                        MediaStoreHelper.isInternalAppWorkingFile(context, fileToExport)
-                    ) {
-                        val resolvedPublicPath = runCatching { Uri.parse(exportedUri) }.getOrNull()
-                            ?.let { MediaStoreHelper.resolveDirectReadableFile(context, it)?.absolutePath }
-                        runCatching { if (fileToExport.exists()) fileToExport.delete() }
-                        if (fileToExport.absolutePath == targetFile.absolutePath) {
-                            updatedPrimaryOutputPath = resolvedPublicPath ?: ""
+            // Once a file is exported, that fact must reach the DB even if the task is paused or
+            // canceled meanwhile; otherwise resuming would export it again as "name (1)". Copying a
+            // single file can still be aborted (its partial copy is removed and resume starts over).
+            // yt-dlp results can't be re-exported after their staging dir is gone, so those finish.
+            val taskContext = currentCoroutineContext()
+            val checkActive: () -> Unit = if (currentTask.sourceType == SourceType.YTDLP) {
+                {}
+            } else {
+                { taskContext.ensureActive() }
+            }
+            withContext(NonCancellable) {
+                exportEntries.forEach { (fileToExport, exportCategory) ->
+                    val exportedUri = exportSingleFile(
+                        fileToExport = fileToExport,
+                        exportCategory = exportCategory,
+                        fallbackMime = latest.mimeType,
+                        customFolderUri = customFolderUri,
+                        checkActive = checkActive
+                    )
+                    if (exportedUri == null && fileToExport.absolutePath == targetFile.absolutePath) {
+                        throw exportFailure(fileToExport)
+                    }
+                    if (exportedUri != null) {
+                        persistedExportUris.add(exportedUri)
+                        // Saved before the staging copy is deleted, in case the process dies in between
+                        latest = latest.copy(exportedUrisJson = json.encodeToString(persistedExportUris.toList()))
+                        dao.update(latest)
+                        // When exported via MediaStore/SAF content:// URI and not needed for pending
+                        // auto-conversion, remove the internal staging copy so only 1 file exists on device.
+                        val isContentExport = exportedUri.startsWith("content://", ignoreCase = true)
+                        val isPrimaryNeededForConvert = willAutoConvert &&
+                            fileToExport.absolutePath == targetFile.absolutePath
+                        if (isContentExport && !isPrimaryNeededForConvert &&
+                            MediaStoreHelper.isInternalAppWorkingFile(context, fileToExport)
+                        ) {
+                            val resolvedPublicPath = runCatching { Uri.parse(exportedUri) }.getOrNull()
+                                ?.let { MediaStoreHelper.resolveDirectReadableFile(context, it)?.absolutePath }
+                            runCatching { if (fileToExport.exists()) fileToExport.delete() }
+                            if (fileToExport.absolutePath == targetFile.absolutePath) {
+                                updatedPrimaryOutputPath = resolvedPublicPath ?: ""
+                            }
+                            additionalOutputPaths.remove(fileToExport.absolutePath)
                         }
-                        additionalOutputPaths.remove(fileToExport.absolutePath)
                     }
                 }
-            }
 
-            latest = latest.copy(
-                outputFilePath = updatedPrimaryOutputPath,
-                exportedUrisJson = json.encodeToString(persistedExportUris.toList()),
-                additionalOutputPathsJson = json.encodeToString(additionalOutputPaths.toList())
-            )
-            dao.update(latest)
+                latest = latest.copy(
+                    outputFilePath = updatedPrimaryOutputPath,
+                    exportedUrisJson = json.encodeToString(persistedExportUris.toList()),
+                    additionalOutputPathsJson = json.encodeToString(additionalOutputPaths.toList())
+                )
+                if (willAutoConvert) {
+                    dao.update(latest)
+                } else {
+                    finishTaskWithStatus(
+                        latest.copy(
+                            status = DownloadStatus.COMPLETED,
+                            speedBytesPerSec = 0L,
+                            conversionMessage = verificationNote ?: latest.conversionMessage,
+                            completedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
 
             if (willAutoConvert) {
                 runConversionForTask(
@@ -1209,15 +1319,6 @@ class DownloadOrchestrator(
                     deferredPrimaryVideoExport = deferPrimaryVideoExport,
                     primaryExportCategory = primaryExportCategory,
                     customFolderUri = customFolderUri
-                )
-            } else {
-                finishTaskWithStatus(
-                    latest.copy(
-                        status = DownloadStatus.COMPLETED,
-                        speedBytesPerSec = 0L,
-                        conversionMessage = verificationNote ?: latest.conversionMessage,
-                        completedAt = System.currentTimeMillis()
-                    )
                 )
             }
         } catch (ce: CancellationException) {
@@ -1237,11 +1338,169 @@ class DownloadOrchestrator(
         }
     }
 
+    /**
+     * Handles tasks that were stopped after their file had already been saved. Exporting them again
+     * would create a second copy, so only a still pending audio conversion is continued.
+     */
+    private suspend fun completeIfAlreadyExported(task: DownloadTaskEntity): Boolean {
+        if (MediaStoreHelper.parseExportedUris(task.exportedUrisJson).isEmpty()) return false
+        val conversionPending = task.autoConvertToAudio &&
+            task.convertedAudioPath.isNullOrBlank() &&
+            task.outputFilePath.isNotBlank() &&
+            File(task.outputFilePath).exists() &&
+            LinkResolver.isLikelyVideoFile(task.fileName, task.mimeType)
+        if (conversionPending) {
+            runConversionForTask(task)
+        } else {
+            finishTaskWithStatus(
+                task.copy(
+                    status = DownloadStatus.COMPLETED,
+                    speedBytesPerSec = 0L,
+                    completedAt = task.completedAt ?: System.currentTimeMillis()
+                )
+            )
+        }
+        return true
+    }
+
+    /** Resolves [task]'s original URL again, keeping its partial file and saved progress usable. */
+    private suspend fun resolveTaskLink(
+        task: DownloadTaskEntity,
+        userAgent: String,
+        clientOverride: OkHttpClient?,
+        proxyConfig: ProxyConfig,
+        forcePrivateStaging: Boolean
+    ): DownloadTaskEntity {
+        val savedHeaders = runCatching {
+            json.decodeFromString<Map<String, String>>(task.headersJson)
+        }.getOrDefault(emptyMap())
+        val resolvedList = linkResolver.resolve(
+            url = task.originalUrl,
+            customHeaders = savedHeaders,
+            userAgent = userAgent,
+            httpClientOverride = clientOverride,
+            proxyConfig = proxyConfig
+        )
+        val resolved = resolvedList.firstOrNull {
+            task.fileName.isNotBlank() && it.fileName.equals(task.fileName, ignoreCase = true)
+        } ?: resolvedList.firstOrNull {
+            task.totalBytes > 0L && it.totalBytes == task.totalBytes
+        } ?: resolvedList.first()
+
+        val hasProgress = task.downloadedBytes > 0L
+        if (hasProgress && task.totalBytes > 0L && resolved.totalBytes > 0L && resolved.totalBytes != task.totalBytes) {
+            throw IOException(
+                "The file changed on the server: it is now ${MediaStoreHelper.formatBytes(resolved.totalBytes)}, " +
+                    "but the saved part belongs to a ${MediaStoreHelper.formatBytes(task.totalBytes)} file. " +
+                    "Remove this download and add it again"
+            )
+        }
+
+        // Preserve existing partial file path if resuming from saved chunks
+        val outFile = if (task.outputFilePath.isNotBlank()) {
+            File(task.outputFilePath).also { it.parentFile?.mkdirs() }
+        } else {
+            val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
+            enqueueMutex.withLock {
+                reserveOutputFile(
+                    MediaStoreHelper.getAppDownloadDir(context, category, forcePrivateStaging),
+                    resolved.fileName
+                ).also { reserved ->
+                    dao.getById(task.id)?.let { dao.update(it.copy(outputFilePath = reserved.absolutePath)) }
+                }
+            }
+        }
+        val sourceTypeChanged = task.sourceType in FILE_SOURCE_TYPES && resolved.sourceType in FILE_SOURCE_TYPES
+        return task.copy(
+            resolvedUrl = resolved.directUrl,
+            headersJson = json.encodeToString(resolved.headers),
+            fileName = outFile.name,
+            mimeType = resolved.mimeType ?: task.mimeType,
+            sourceType = if (sourceTypeChanged) resolved.sourceType else task.sourceType,
+            totalBytes = if (task.totalBytes > 0L) task.totalBytes else resolved.totalBytes,
+            supportsRange = resolved.supportsRange || (hasProgress && task.supportsRange),
+            outputFilePath = outFile.absolutePath,
+            megaKeyHex = resolved.megaKeyHex,
+            megaNonceHex = resolved.megaNonceHex
+        )
+    }
+
+    /**
+     * Downloads a plain file and, when its link expires midway (common for Google Drive and other
+     * hosts with signed URLs), fetches a new link and continues from the saved chunks.
+     */
+    private suspend fun downloadFileRefreshingLink(
+        startTask: DownloadTaskEntity,
+        targetFile: File,
+        speedLimitKbPerSec: Int,
+        clientOverride: OkHttpClient?,
+        refreshLink: suspend (DownloadTaskEntity) -> DownloadTaskEntity,
+        onProgress: suspend (DownloadProgressSnapshot) -> Unit
+    ) {
+        var task = startTask
+        var bytesAtLastRefresh = -1L
+        var refreshesWithoutProgress = 0
+        while (true) {
+            try {
+                downloadEngine.download(
+                    directUrl = task.resolvedUrl ?: task.originalUrl,
+                    headers = runCatching {
+                        json.decodeFromString<Map<String, String>>(task.headersJson)
+                    }.getOrDefault(emptyMap()),
+                    outputFile = targetFile,
+                    totalBytes = task.totalBytes,
+                    supportsRange = task.supportsRange,
+                    threadCount = task.threadCount,
+                    existingChunks = runCatching {
+                        json.decodeFromString<List<ChunkSegment>>(task.chunksJson)
+                    }.getOrDefault(emptyList()),
+                    megaKeyHex = task.megaKeyHex,
+                    megaNonceHex = task.megaNonceHex,
+                    speedLimitKbPerSec = speedLimitKbPerSec,
+                    httpClientOverride = clientOverride,
+                    onProgress = onProgress
+                )
+                return
+            } catch (e: ChunkHttpException) {
+                val canRefresh = e.statusCode in EXPIRED_LINK_STATUS_CODES &&
+                    e.errorCode == null &&
+                    (task.sourceType != SourceType.DIRECT || task.resolvedUrl != task.originalUrl)
+                if (!canRefresh) throw e
+
+                val saved = dao.getById(task.id) ?: throw e
+                refreshesWithoutProgress = if (saved.downloadedBytes > bytesAtLastRefresh) {
+                    1
+                } else {
+                    refreshesWithoutProgress + 1
+                }
+                if (refreshesWithoutProgress > MAX_LINK_REFRESHES_WITHOUT_PROGRESS) throw e
+                bytesAtLastRefresh = saved.downloadedBytes
+                delay((refreshesWithoutProgress - 1) * LINK_REFRESH_BACKOFF_MS)
+
+                task = refreshLink(saved)
+                dao.update(task)
+            }
+        }
+    }
+
+    private fun exportFailure(file: File): IOException {
+        val neededBytes = file.length()
+        val freeBytes = MediaStoreHelper.freeSharedStorageBytes()
+        val reason = if (freeBytes in 0L until neededBytes) {
+            "Not enough storage to save ${file.name}: ${MediaStoreHelper.formatBytes(neededBytes)} needed, " +
+                "${MediaStoreHelper.formatBytes(freeBytes)} free. The downloaded data is kept, so free up space first"
+        } else {
+            "Could not save ${file.name} to the download folder. The downloaded data is kept"
+        }
+        return IOException(reason)
+    }
+
     private fun exportSingleFile(
         fileToExport: File,
         exportCategory: DownloadCategory,
         fallbackMime: String?,
-        customFolderUri: String?
+        customFolderUri: String?,
+        checkActive: () -> Unit = {}
     ): String? {
         val fileMime = LinkResolver.guessMimeFromFileName(fileToExport.name)
             ?: fallbackMime
@@ -1251,7 +1510,8 @@ class DownloadOrchestrator(
                 context = context,
                 sourceFile = fileToExport,
                 treeUriString = customFolderUri,
-                mimeType = fileMime
+                mimeType = fileMime,
+                checkActive = checkActive
             )
         } else {
             null
@@ -1261,7 +1521,8 @@ class DownloadOrchestrator(
             sourceFile = fileToExport,
             mimeType = fileMime,
             isAudio = false,
-            category = exportCategory
+            category = exportCategory,
+            checkActive = checkActive
         )
         return exportedUri?.toString()
     }
@@ -1433,12 +1694,24 @@ class DownloadOrchestrator(
         }
     }
 
-    private fun uniqueFile(dir: File, fileName: String): File {
+    private fun showToast(message: String) {
+        scope.launch(Dispatchers.Main) {
+            runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    /** Like [uniqueFile], but also avoids paths of tasks that haven't created their file yet. */
+    private suspend fun reserveOutputFile(dir: File, fileName: String): File {
+        val reservedPaths = dao.getByStatuses(RETAINED_STAGING_STATUSES).mapTo(HashSet()) { it.outputFilePath }
+        return uniqueFile(dir, fileName, reservedPaths)
+    }
+
+    private fun uniqueFile(dir: File, fileName: String, reservedPaths: Set<String> = emptySet()): File {
         val base = fileName.substringBeforeLast('.', fileName)
         val ext = fileName.substringAfterLast('.', "")
         var candidate = File(dir, fileName)
         var counter = 1
-        while (candidate.exists()) {
+        while (candidate.exists() || candidate.absolutePath in reservedPaths) {
             val nextName = if (ext.isNotEmpty()) "${base}_$counter.$ext" else "${base}_$counter"
             candidate = File(dir, nextName)
             counter++
@@ -1448,6 +1721,27 @@ class DownloadOrchestrator(
 
     companion object {
         private const val PROGRESS_DB_FLUSH_INTERVAL_MS = 2000L
+        private const val MAX_LINK_REFRESHES_WITHOUT_PROGRESS = 2
+        private const val LINK_REFRESH_BACKOFF_MS = 5000L
+        private val EXPIRED_LINK_STATUS_CODES = setOf(401, 403, 410)
+        private val FILE_SOURCE_TYPES = setOf(
+            SourceType.DIRECT,
+            SourceType.GOFILE,
+            SourceType.MEGA,
+            SourceType.PIXELDRAIN,
+            SourceType.GDRIVE
+        )
+        private val RUNNING_STATUSES = listOf(
+            DownloadStatus.RESOLVING,
+            DownloadStatus.DOWNLOADING,
+            DownloadStatus.CONVERTING
+        )
+        private val UNFINISHED_STATUSES = listOf(
+            DownloadStatus.QUEUED,
+            DownloadStatus.RESOLVING,
+            DownloadStatus.DOWNLOADING,
+            DownloadStatus.PAUSED
+        )
         private val RETAINED_STAGING_STATUSES = listOf(
             DownloadStatus.QUEUED,
             DownloadStatus.RESOLVING,

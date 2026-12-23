@@ -3,6 +3,7 @@ package com.vertdl.downloader.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Message
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
@@ -68,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,11 +78,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -112,8 +118,83 @@ private class VertDlSnifferBridge(
     }
 }
 
+/**
+ * Address bar input. Focusing it selects the whole URL, so typing or pasting replaces it. While
+ * focused, page events don't overwrite what the user typed; leaving it shows the page URL again.
+ */
+@Composable
+internal fun BrowserAddressField(
+    url: String,
+    focused: Boolean,
+    onFocusedChange: (Boolean) -> Unit,
+    onSubmit: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var editValue by remember { mutableStateOf(TextFieldValue(url)) }
+    val clipboardManager = LocalClipboardManager.current
+    val shownValue = if (focused) editValue else TextFieldValue(url)
+
+    LaunchedEffect(focused) {
+        // Runs after the tap that gave focus has placed its cursor, which would drop the selection
+        if (focused) editValue = editValue.copy(selection = TextRange(0, editValue.text.length))
+    }
+
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (shownValue.text.isBlank()) {
+                Text(
+                    text = "Search DuckDuckGo or URL",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            BasicTextField(
+                value = shownValue,
+                onValueChange = { if (focused) editValue = it },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface
+                ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { onSubmit(editValue.text) }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { state ->
+                        if (state.isFocused != focused) {
+                            if (state.isFocused) editValue = TextFieldValue(url, TextRange(0, url.length))
+                            onFocusedChange(state.isFocused)
+                        }
+                    }
+            )
+        }
+        if (focused) {
+            IconButton(
+                onClick = {
+                    clipboardManager.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { pasted ->
+                        editValue = TextFieldValue(pasted, TextRange(pasted.length))
+                    }
+                },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentPaste,
+                    contentDescription = "Replace with copied link",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun BrowserSnifferScreen(
     initialUrl: String = BrowserSnifferHelper.DEFAULT_HOMEPAGE,
@@ -129,6 +210,7 @@ fun BrowserSnifferScreen(
         } ?: BrowserSnifferHelper.DEFAULT_HOMEPAGE
     }
     var addressText by remember { mutableStateOf(startUrl) }
+    var addressFocused by remember { mutableStateOf(false) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
@@ -333,13 +415,13 @@ fun BrowserSnifferScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = if (addressText.startsWith("https://", ignoreCase = true)) {
+                                    imageVector = if (!addressFocused && addressText.startsWith("https://", ignoreCase = true)) {
                                         Icons.Default.Lock
                                     } else {
                                         Icons.Default.Search
                                     },
                                     contentDescription = null,
-                                    tint = if (addressText.startsWith("https://", ignoreCase = true)) {
+                                    tint = if (!addressFocused && addressText.startsWith("https://", ignoreCase = true)) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -347,49 +429,32 @@ fun BrowserSnifferScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier.weight(1f),
-                                    contentAlignment = Alignment.CenterStart
-                                ) {
-                                    if (addressText.isBlank()) {
-                                        Text(
-                                            text = "Search DuckDuckGo or URL",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                BrowserAddressField(
+                                    url = addressText,
+                                    focused = addressFocused,
+                                    onFocusedChange = { addressFocused = it },
+                                    onSubmit = { navigateTo(it) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!addressFocused) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isLoading) {
+                                                webViewRef?.stopLoading()
+                                                loadProgress = 100
+                                            } else {
+                                                webViewRef?.reload()
+                                            }
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                            contentDescription = if (isLoading) "Stop" else "Reload",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
-                                    BasicTextField(
-                                        value = addressText,
-                                        onValueChange = { addressText = it },
-                                        singleLine = true,
-                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        ),
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                        keyboardActions = KeyboardActions(onGo = { navigateTo(addressText) }),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        if (isLoading) {
-                                            webViewRef?.stopLoading()
-                                            loadProgress = 100
-                                        } else {
-                                            webViewRef?.reload()
-                                        }
-                                    },
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isLoading) Icons.Default.Close else Icons.Default.Refresh,
-                                        contentDescription = if (isLoading) "Stop" else "Reload",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
                                 }
                             }
                         }
@@ -523,6 +588,14 @@ fun BrowserSnifferScreen(
 
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+                        setOnTouchListener { _, event ->
+                            // Tapping the page leaves the address bar, like in any other browser
+                            if (event.actionMasked == MotionEvent.ACTION_DOWN && addressFocused) {
+                                focusManager.clearFocus()
+                            }
+                            false
+                        }
 
                         val webViewInstance = this
                         addJavascriptInterface(

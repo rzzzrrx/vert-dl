@@ -2,6 +2,7 @@ package com.vertdl.downloader.util
 
 import android.app.DownloadManager
 import android.app.RecoverableSecurityException
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -10,6 +11,7 @@ import android.content.IntentSender
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -20,9 +22,12 @@ import com.vertdl.downloader.data.db.DownloadTaskEntity
 import com.vertdl.downloader.data.model.DownloadCategory
 import com.vertdl.downloader.data.model.ProtocolDownloadConfig
 import com.vertdl.downloader.engine.resolver.LinkResolver
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
 
 object MediaStoreHelper {
 
@@ -36,6 +41,7 @@ object MediaStoreHelper {
     const val DEFAULT_AUDIO_RELATIVE_PATH = "Download/vert-dl/Converted"
     private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
     private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
+    private const val EXPORT_BUFFER_BYTES = 1024 * 1024
     private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "opus", "flac", "wav", "ogg", "mka", "aac")
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -97,13 +103,17 @@ object MediaStoreHelper {
      * Indexes or publishes a completed download/audio file into Android's public MediaStore.
      * Downloads go into Download/vert-dl/{Videos,Musics,Compressed,Others}, while converted
      * video-to-audio files stay in their own Download/vert-dl/Converted folder.
+     *
+     * [checkActive] runs between copied blocks and may throw [CancellationException] to abort a long
+     * copy. Whenever the copy doesn't finish, the half-written entry is removed again.
      */
     fun publishToMediaStore(
         context: Context,
         sourceFile: File,
         mimeType: String,
         isAudio: Boolean,
-        category: DownloadCategory? = null
+        category: DownloadCategory? = null,
+        checkActive: () -> Unit = {}
     ): Uri? {
         if (!sourceFile.exists()) return null
 
@@ -116,6 +126,8 @@ object MediaStoreHelper {
             )
             return Uri.fromFile(sourceFile)
         }
+
+        if (freeSharedStorageBytes() in 0L until sourceFile.length()) return null
 
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -135,18 +147,79 @@ object MediaStoreHelper {
 
         val uri = resolver.insert(collection, values) ?: return null
         return try {
-            resolver.openOutputStream(uri)?.use { out ->
-                sourceFile.inputStream().use { input ->
-                    input.copyTo(out, bufferSize = 64 * 1024)
-                }
-            }
+            val out = resolver.openOutputStream(uri) ?: throw IOException("MediaStore returned no output stream")
+            out.use { copyWholeFile(sourceFile, it, checkActive) }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
             uri
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             runCatching { resolver.delete(uri, null, null) }
+            if (e is CancellationException) throw e
             null
+        }
+    }
+
+    /** Free space on the volume holding Download/, or -1 when it can't be determined. */
+    fun freeSharedStorageBytes(): Long =
+        runCatching { Environment.getExternalStorageDirectory()?.usableSpace }
+            .getOrNull()
+            ?.takeIf { it > 0L } // 0 is also returned when the volume can't be queried
+            ?: -1L
+
+    internal fun copyWholeFile(sourceFile: File, out: OutputStream, checkActive: () -> Unit) {
+        val expectedBytes = sourceFile.length()
+        var copiedBytes = 0L
+        sourceFile.inputStream().use { input ->
+            val buffer = ByteArray(EXPORT_BUFFER_BYTES)
+            while (true) {
+                checkActive()
+                val read = input.read(buffer)
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                copiedBytes += read
+            }
+        }
+        if (copiedBytes != expectedBytes) {
+            throw IOException("Copied $copiedBytes of $expectedBytes bytes")
+        }
+    }
+
+    /**
+     * Removes half-written exports left behind when the app was killed during a copy. They are hidden
+     * from the user but keep occupying storage. Only entries older than [startedBeforeMs] are removed,
+     * so exports of the current process are never touched.
+     */
+    fun deleteAbandonedExports(context: Context, startedBeforeMs: Long): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        val resolver = context.contentResolver
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val selection = "${MediaStore.MediaColumns.IS_PENDING} = 1" +
+            " AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ?" +
+            " AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?" +
+            " AND ${MediaStore.MediaColumns.DATE_ADDED} < ?"
+        val args = arrayOf(
+            context.packageName,
+            "$DEFAULT_DOWNLOAD_RELATIVE_PATH/%",
+            (startedBeforeMs / 1000L).toString()
+        )
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val queryArgs = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+                putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+            }
+            resolver.query(collection, projection, queryArgs, null)
+        } else {
+            @Suppress("DEPRECATION")
+            resolver.query(MediaStore.setIncludePending(collection), projection, selection, args, null)
+        }
+        val ids = cursor?.use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }.orEmpty()
+        return ids.count { id ->
+            runCatching {
+                resolver.delete(ContentUris.withAppendedId(collection, id), null, null) > 0
+            }.getOrDefault(false)
         }
     }
 
@@ -162,27 +235,30 @@ object MediaStoreHelper {
         context: Context,
         sourceFile: File,
         treeUriString: String,
-        mimeType: String
+        mimeType: String,
+        checkActive: () -> Unit = {}
     ): Uri? {
         if (!sourceFile.exists() || treeUriString.isBlank()) return null
         val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return null
         val resolver = context.contentResolver
+        var createdUri: Uri? = null
         return try {
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            val createdUri = DocumentsContract.createDocument(
+            val newUri = DocumentsContract.createDocument(
                 resolver,
                 parentDocUri,
                 mimeType,
                 sourceFile.name
             ) ?: return null
-            resolver.openOutputStream(createdUri)?.use { out ->
-                sourceFile.inputStream().use { input ->
-                    input.copyTo(out, bufferSize = 64 * 1024)
-                }
-            } ?: return null
-            createdUri
-        } catch (_: Exception) {
+            createdUri = newUri
+            val out = resolver.openOutputStream(newUri) ?: throw IOException("Folder returned no output stream")
+            out.use { copyWholeFile(sourceFile, it, checkActive) }
+            newUri
+        } catch (e: Exception) {
+            // Don't leave a partial copy behind: the caller falls back to Download/vert-dl
+            createdUri?.let { partial -> runCatching { DocumentsContract.deleteDocument(resolver, partial) } }
+            if (e is CancellationException) throw e
             null
         }
     }

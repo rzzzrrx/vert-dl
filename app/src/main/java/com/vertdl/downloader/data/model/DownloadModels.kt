@@ -8,6 +8,7 @@ enum class SourceType {
     GOFILE,
     MEGA,
     PIXELDRAIN,
+    GDRIVE,
     HLS,
     DASH,
     FTP,

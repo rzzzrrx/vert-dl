@@ -84,6 +84,7 @@ object BrowserSnifferHelper {
         return LinkResolver.isGoFileUrl(trimmed) ||
             LinkResolver.isMegaUrl(trimmed) ||
             LinkResolver.isPixeldrainUrl(trimmed) ||
+            LinkResolver.parseGoogleDriveLink(trimmed) is LinkResolver.Companion.ParsedGoogleDriveTarget.File ||
             LinkResolver.isYtDlpUrl(trimmed)
     }
 
@@ -91,6 +92,7 @@ object BrowserSnifferHelper {
         LinkResolver.isGoFileUrl(url) -> "Grab GoFile"
         LinkResolver.isMegaUrl(url) -> "Grab Mega"
         LinkResolver.isPixeldrainUrl(url) -> "Grab Pixeldrain"
+        LinkResolver.isGoogleDriveUrl(url) -> "Grab Google Drive"
         else -> LinkResolver.detectVideoPlatformLabel(url)?.let { "Grab $it" } ?: "Grab Current Page"
     }
 

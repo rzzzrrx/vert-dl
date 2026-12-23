@@ -28,6 +28,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,7 +63,8 @@ class LinkResolver(
     private val goFileApiBaseUrl: String = "https://api.gofile.io",
     private val megaApiUrl: String = "https://g.api.mega.nz/cs",
     private val cookieProvider: (String) -> String? = { null },
-    private val pixeldrainApiBaseUrlOverride: String? = null
+    private val pixeldrainApiBaseUrlOverride: String? = null,
+    private val googleDriveDownloadUrl: String = "https://drive.usercontent.google.com/download"
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -79,6 +83,7 @@ class LinkResolver(
             SourceType.MEGA -> resolveMega(trimmed, userAgent, activeClient)
             SourceType.GOFILE -> resolveGoFile(trimmed, password, customHeaders, userAgent, activeClient)
             SourceType.PIXELDRAIN -> resolvePixeldrain(trimmed, customHeaders, userAgent, activeClient)
+            SourceType.GDRIVE -> listOf(resolveGoogleDrive(trimmed, customHeaders, userAgent, activeClient))
             SourceType.FTP -> listOf(resolveFtp(trimmed, proxyConfig))
             SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent, activeClient))
             SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent, activeClient))
@@ -95,6 +100,7 @@ class LinkResolver(
             Companion.isMegaUrl(trimmed) -> SourceType.MEGA
             Companion.isGoFileUrl(trimmed) -> SourceType.GOFILE
             Companion.isPixeldrainUrl(trimmed) -> SourceType.PIXELDRAIN
+            Companion.isGoogleDriveUrl(trimmed) -> SourceType.GDRIVE
             isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH
@@ -1269,6 +1275,186 @@ class LinkResolver(
     }
 
     /**
+     * Resolves Google Drive share, `uc`, and `drive.usercontent.google.com` links by file ID.
+     *
+     * Links captured from the browser carry a short-lived `at`/`uuid` token and start returning
+     * HTTP 403 once it expires, so they are always rebuilt from the file ID instead of being reused.
+     */
+    internal fun resolveGoogleDrive(
+        url: String,
+        customHeaders: Map<String, String> = emptyMap(),
+        userAgent: String = AppSettings.DEFAULT_USER_AGENT,
+        activeClient: OkHttpClient = httpClient
+    ): ResolvedMedia {
+        val target = when (val parsed = parseGoogleDriveLink(url)) {
+            is ParsedGoogleDriveTarget.File -> parsed
+            is ParsedGoogleDriveTarget.Folder -> throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                GOOGLE_DRIVE_LABEL,
+                "Google Drive folders can't be downloaded directly. Open the folder and grab each file instead"
+            )
+            null -> throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                GOOGLE_DRIVE_LABEL,
+                "Unsupported Google Drive URL format"
+            )
+        }
+
+        val cookie = mergeCookieHeaderValues(
+            cookieProvider(googleDriveDownloadUrl),
+            findHeaderIgnoreCase(customHeaders, "Cookie")
+        )
+        val headers = buildMap {
+            put(
+                "User-Agent",
+                sanitizeWebViewUserAgent(
+                    findHeaderIgnoreCase(customHeaders, "User-Agent")?.takeIf { it.isNotBlank() } ?: userAgent
+                )
+            )
+            put("Accept", "*/*")
+            // Look like a link opened from the address bar: Drive answers cross-site fetches with HTTP 403
+            put("Sec-Fetch-Site", "none")
+            put("Sec-Fetch-Mode", "navigate")
+            put("Sec-Fetch-Dest", "document")
+            put("Sec-Fetch-User", "?1")
+            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+        }
+
+        val downloadUrl = googleDriveDownloadUrl.toHttpUrl().newBuilder()
+            .addQueryParameter("id", target.fileId)
+            .addQueryParameter("export", "download")
+            .addQueryParameter("authuser", target.authUser ?: "0")
+            .addQueryParameter("confirm", "t")
+            .apply { target.resourceKey?.let { addQueryParameter("resourcekey", it) } }
+            .build()
+
+        var activeHeaders = headers
+        var probe = probeGoogleDrive(downloadUrl, activeHeaders, activeClient)
+        if (probe is GoogleDriveProbe.Rejected && probe.isAccessError && cookie != null) {
+            // Cookies of the wrong signed-in account can block a file that is public
+            val anonymousHeaders = headers - "Cookie"
+            val anonymousProbe = probeGoogleDrive(downloadUrl, anonymousHeaders, activeClient)
+            if (anonymousProbe !is GoogleDriveProbe.Rejected) {
+                probe = anonymousProbe
+                activeHeaders = anonymousHeaders
+            }
+        }
+        if (probe is GoogleDriveProbe.Confirm) {
+            probe = probeGoogleDrive(probe.url, activeHeaders, activeClient)
+        }
+
+        return when (probe) {
+            is GoogleDriveProbe.File -> ResolvedMedia(
+                originalUrl = target.toShareUrl(),
+                directUrl = probe.url,
+                fileName = sanitizeFileName(probe.fileName ?: "gdrive_${target.fileId}.bin"),
+                totalBytes = probe.totalBytes,
+                supportsRange = probe.supportsRange && probe.totalBytes > 0L,
+                mimeType = probe.fileName?.let { guessMimeFromFileName(it) } ?: probe.mimeType,
+                headers = activeHeaders,
+                sourceType = SourceType.GDRIVE
+            )
+            is GoogleDriveProbe.Rejected -> throw LinkResolutionException(
+                probe.category,
+                GOOGLE_DRIVE_LABEL,
+                probe.message
+            )
+            is GoogleDriveProbe.Confirm -> throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                GOOGLE_DRIVE_LABEL,
+                "Google Drive keeps asking to confirm this download"
+            )
+        }
+    }
+
+    private sealed class GoogleDriveProbe {
+        data class File(
+            val url: String,
+            val fileName: String?,
+            val totalBytes: Long,
+            val supportsRange: Boolean,
+            val mimeType: String?
+        ) : GoogleDriveProbe()
+
+        /** The "can't scan this file for viruses" page; [url] is where its Download button leads. */
+        data class Confirm(val url: HttpUrl) : GoogleDriveProbe()
+
+        data class Rejected(
+            val category: FailureCategory,
+            val message: String,
+            val isAccessError: Boolean = false
+        ) : GoogleDriveProbe()
+    }
+
+    private fun probeGoogleDrive(
+        url: HttpUrl,
+        headers: Map<String, String>,
+        activeClient: OkHttpClient
+    ): GoogleDriveProbe {
+        val req = Request.Builder()
+            .url(url)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .header("Range", "bytes=0-0")
+            .get()
+            .build()
+
+        return activeClient.newCall(req).execute().use { resp ->
+            val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+            val contentDisposition = resp.header("Content-Disposition")
+            // An actual .html file is still sent as an attachment, unlike Drive's own pages
+            val isFile = resp.isSuccessful &&
+                (contentDisposition != null || !contentType.equals("text/html", ignoreCase = true))
+            if (isFile) {
+                val isPartial = resp.code == 206
+                val total = if (isPartial) {
+                    resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                } else {
+                    resp.header("Content-Length")?.toLongOrNull()
+                }
+                return@use GoogleDriveProbe.File(
+                    url = resp.request.url.toString(),
+                    fileName = contentDisposition
+                        ?.let { extractFileName(it, "", contentType) }
+                        ?.takeIf { it.isNotBlank() },
+                    totalBytes = total ?: -1L,
+                    supportsRange = isPartial,
+                    mimeType = contentType
+                )
+            }
+
+            val page = runCatching { resp.peekBody(MAX_GOOGLE_DRIVE_PAGE_BYTES).string() }.getOrDefault("")
+            val confirmUrl = if (resp.isSuccessful) parseGoogleDriveConfirmUrl(resp.request.url, page) else null
+            when {
+                confirmUrl != null -> GoogleDriveProbe.Confirm(confirmUrl)
+                resp.code == 429 || GOOGLE_DRIVE_QUOTA_REGEX.containsMatchIn(page) -> GoogleDriveProbe.Rejected(
+                    FailureCategory.RATE_LIMITED,
+                    "Too many people downloaded this file recently, so Google Drive blocked it for now (up to 24 hours)",
+                    isAccessError = true
+                )
+                resp.request.url.host == "accounts.google.com" -> GoogleDriveProbe.Rejected(
+                    FailureCategory.RESOLVER_FAILED,
+                    "This file is private and needs a signed-in Google account",
+                    isAccessError = true
+                )
+                resp.code == 404 -> GoogleDriveProbe.Rejected(
+                    FailureCategory.FILE_NOT_FOUND,
+                    "File not found, or it isn't shared with you (HTTP 404)",
+                    isAccessError = true
+                )
+                resp.code >= 500 -> GoogleDriveProbe.Rejected(
+                    FailureCategory.SERVER_ERROR,
+                    "Google Drive returned HTTP ${resp.code}"
+                )
+                else -> GoogleDriveProbe.Rejected(
+                    FailureCategory.RESOLVER_FAILED,
+                    "Google Drive denied access to this file (HTTP ${resp.code}). It may be private",
+                    isAccessError = true
+                )
+            }
+        }
+    }
+
+    /**
      * Probes a direct HTTP/HTTPS URL via HEAD (with fallback to `Range: bytes=0-0` GET)
      * to determine filename, Content-Length, and byte-range support.
      */
@@ -1424,8 +1610,29 @@ class LinkResolver(
             Regex("""^/(?:d|api/filesystem)/([A-Za-z0-9_-]+)(?:/(.*))?$""", RegexOption.IGNORE_CASE)
         private val PIXELDRAIN_ITEM_FRAGMENT_REGEX =
             Regex("""(?:^|[&#])item=(\d+)""", RegexOption.IGNORE_CASE)
+        private const val GOOGLE_DRIVE_LABEL = "Google Drive"
+        private const val MAX_GOOGLE_DRIVE_PAGE_BYTES = 512L * 1024L
+        private val GOOGLE_DRIVE_HOSTS = setOf(
+            "drive.google.com",
+            "docs.google.com",
+            "drive.usercontent.google.com"
+        )
+        private val GOOGLE_DRIVE_ID_REGEX = Regex("""[A-Za-z0-9_-]{10,}""")
+        private val GOOGLE_DRIVE_FILE_PATH_REGEX =
+            Regex("""/file/(?:u/(\d+)/)?d/([A-Za-z0-9_-]{10,})(?:/|$)""")
+        private val GOOGLE_DRIVE_FOLDER_PATH_REGEX =
+            Regex("""/drive/(?:u/\d+/)?(?:mobile/)?folders/([A-Za-z0-9_-]{10,})(?:/|$)""")
+        private val GOOGLE_DRIVE_USER_PATH_REGEX = Regex("""/u/(\d+)/""")
+        private val GOOGLE_DRIVE_QUOTA_REGEX =
+            Regex("""quota exceeded|too many users have viewed or downloaded""", RegexOption.IGNORE_CASE)
+        private val HTML_FORM_REGEX =
+            Regex("""<form\b([^>]*)>(.*?)</form>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val HTML_INPUT_REGEX = Regex("""<input\b([^>]*)>""", RegexOption.IGNORE_CASE)
+
         private val WEBVIEW_WV_TOKEN_REGEX = Regex(""";\s*wv\b""", RegexOption.IGNORE_CASE)
         private val WEBVIEW_VERSION_TOKEN_REGEX = Regex("""\bVersion/\d+(?:\.\d+)?\s+""", RegexOption.IGNORE_CASE)
+
+        private val GOOGLE_DRIVE_KEY_REGEX = Regex("""[A-Za-z0-9_-]+""")
 
         private val GOFILE_AUTH_RETRY_STATUSES = setOf(
             "error-notPremium",
@@ -1516,6 +1723,25 @@ class LinkResolver(
             ) : ParsedPixeldrainTarget()
         }
 
+        sealed class ParsedGoogleDriveTarget {
+            data class File(
+                val fileId: String,
+                val resourceKey: String? = null,
+                val authUser: String? = null
+            ) : ParsedGoogleDriveTarget() {
+                fun toShareUrl(): String {
+                    val query = listOfNotNull(
+                        resourceKey?.let { "resourcekey=$it" },
+                        authUser?.let { "authuser=$it" }
+                    ).joinToString("&")
+                    val base = "https://drive.google.com/file/d/$fileId/view"
+                    return if (query.isEmpty()) base else "$base?$query"
+                }
+            }
+
+            data class Folder(val folderId: String) : ParsedGoogleDriveTarget()
+        }
+
         sealed class ParsedMegaTarget {
             data class File(val fileId: String, val key: String) : ParsedMegaTarget()
             data class Folder(
@@ -1536,6 +1762,62 @@ class LinkResolver(
         }
 
         fun isPixeldrainUrl(url: String): Boolean = parsePixeldrainLink(url) != null
+
+        fun isGoogleDriveUrl(url: String): Boolean = parseGoogleDriveLink(url) != null
+
+        fun parseGoogleDriveLink(url: String): ParsedGoogleDriveTarget? {
+            val trimmed = url.trim()
+            val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+            val parsed = candidate.toHttpUrlOrNull() ?: return null
+            if (parsed.host !in GOOGLE_DRIVE_HOSTS) return null
+
+            val path = parsed.encodedPath
+            GOOGLE_DRIVE_FOLDER_PATH_REGEX.find(path)?.let {
+                return ParsedGoogleDriveTarget.Folder(it.groupValues[1])
+            }
+            val queryId = parsed.queryParameter("id")?.takeIf { GOOGLE_DRIVE_ID_REGEX.matches(it) }
+            val action = path.trimEnd('/').substringAfterLast('/')
+            if (queryId != null && (action == "folderview" || action == "embeddedfolderview")) {
+                return ParsedGoogleDriveTarget.Folder(queryId)
+            }
+
+            val fileMatch = GOOGLE_DRIVE_FILE_PATH_REGEX.find(path)
+            val fileId = fileMatch?.groupValues?.get(2)
+                ?: queryId?.takeIf { action == "uc" || action == "open" || action == "download" }
+                ?: return null
+            val authUser = parsed.queryParameter("authuser")
+                ?: fileMatch?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
+                ?: GOOGLE_DRIVE_USER_PATH_REGEX.find(path)?.groupValues?.get(1)
+            return ParsedGoogleDriveTarget.File(
+                fileId = fileId,
+                resourceKey = parsed.queryParameter("resourcekey")?.takeIf { GOOGLE_DRIVE_KEY_REGEX.matches(it) },
+                authUser = authUser?.takeIf { user -> user != "0" && user.isNotEmpty() && user.all { it.isDigit() } }
+            )
+        }
+
+        /** Rebuilds the URL behind the "Download anyway" button of Drive's virus-scan warning page. */
+        internal fun parseGoogleDriveConfirmUrl(pageUrl: HttpUrl, html: String): HttpUrl? {
+            val form = HTML_FORM_REGEX.findAll(html)
+                .firstOrNull { htmlAttribute(it.groupValues[1], "id") == "download-form" }
+                ?: return null
+            val action = htmlAttribute(form.groupValues[1], "action") ?: return null
+            // The request carries Google cookies, so never follow the form to another host
+            val base = pageUrl.resolve(action)
+                ?.takeIf { it.host == pageUrl.host || it.host in GOOGLE_DRIVE_HOSTS }
+                ?: return null
+            val builder = base.newBuilder()
+            HTML_INPUT_REGEX.findAll(form.groupValues[2]).forEach { input ->
+                val name = htmlAttribute(input.groupValues[1], "name")?.takeIf { it.isNotBlank() } ?: return@forEach
+                builder.setQueryParameter(name, htmlAttribute(input.groupValues[1], "value").orEmpty())
+            }
+            return builder.build()
+        }
+
+        private fun htmlAttribute(attributes: String, name: String): String? =
+            Regex("""(?:^|\s)$name\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+                .find(attributes)
+                ?.let { match -> match.groupValues[1].ifEmpty { match.groupValues[2] } }
+                ?.replace("&amp;", "&")
 
         fun isPixeldrainDirectFileUrl(url: String): Boolean {
             val trimmed = url.trim()

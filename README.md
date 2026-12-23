@@ -27,6 +27,7 @@ A native Android multi-threaded download manager and offline **FFmpeg** audio st
 | **HLS (`.m3u8`) & DASH (`.mpd`)** | Quality selection, segmented download, AES-128 stream decryption, and live HLS recording |
 | **Mega.nz** | Resolves `mega.nz/file/<id>#<key>` & legacy links with **streaming AES-128-CTR decryption at arbitrary chunk offsets** for multi-threaded downloads |
 | **GoFile.io** | Automatic guest token acquisition, single-file and folder resolution, password-protected links, and `accountToken` cookie handling |
+| **Google Drive** | Resolves share and direct links, passes the large-file scan warning, reuses the Browser sign-in for private files, and refreshes expired links mid-download |
 | **FTP** | Direct FTP downloads with size probing |
 
 ### Built-in Offline FFmpeg Audio Studio
