@@ -618,6 +618,9 @@ private fun DownloadItemCard(
     }
     val percentInt = (progress * 100).toInt()
     val isDownloading = task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.RESOLVING
+    // All bytes received; the finished file is being verified and copied to the download folder
+    val isSaving = task.status == DownloadStatus.DOWNLOADING &&
+        task.totalBytes > 0L && task.downloadedBytes >= task.totalBytes
     val isConverting = task.status == DownloadStatus.CONVERTING
     val isPaused = task.status == DownloadStatus.PAUSED
     val isFailed = task.status == DownloadStatus.FAILED
@@ -647,6 +650,7 @@ private fun DownloadItemCard(
         SourceType.GOFILE -> "GoFile"
         SourceType.MEGA -> "Mega"
         SourceType.PIXELDRAIN -> "Pixeldrain"
+        SourceType.GDRIVE -> "Google Drive"
         SourceType.HLS -> "HLS"
         SourceType.DASH -> "DASH"
         SourceType.FTP -> "FTP"
@@ -671,7 +675,7 @@ private fun DownloadItemCard(
         isDownloading -> Triple(
             MaterialTheme.colorScheme.primaryContainer,
             MaterialTheme.colorScheme.onPrimaryContainer,
-            "Downloading"
+            if (isSaving) "Saving" else "Downloading"
         )
         isConverting -> Triple(
             MaterialTheme.colorScheme.primaryContainer,
@@ -839,6 +843,7 @@ private fun DownloadItemCard(
                                 isFailed -> task.errorMessage ?: "Download failed"
                                 task.status == DownloadStatus.RESOLVING -> "Resolving stream..."
                                 isConverting -> task.conversionMessage ?: "Converting audio..."
+                                isSaving -> "Saving to your download folder..."
                                 else -> sizeText
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -849,7 +854,7 @@ private fun DownloadItemCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (task.status == DownloadStatus.DOWNLOADING) {
+                            if (task.status == DownloadStatus.DOWNLOADING && !isSaving) {
                                 Text(
                                     text = "${formatSpeedMb(task.speedBytesPerSec)} MB/s",
                                     style = MaterialTheme.typography.labelSmall,

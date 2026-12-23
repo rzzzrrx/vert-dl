@@ -74,6 +74,8 @@ object DownloadErrorFormatter {
                         } else {
                             "Verify the URL and network/proxy connection, then tap Retry."
                         }
+                    } else if (throwable.sourceLabel == "Google Drive") {
+                        "Open the link in the Browser tab, sign in to an account that can access it, then tap Grab."
                     } else {
                         "Verify the URL (and password if GoFile is protected), then tap Retry."
                     }
@@ -144,7 +146,7 @@ object DownloadErrorFormatter {
                         category = FailureCategory.FILE_NOT_FOUND,
                         title = "File not found / Link expired (HTTP ${throwable.statusCode})",
                         detail = reason,
-                        nextStep = "Tap Retry to refresh Mega/GoFile links from the last saved chunk, or update the URL."
+                        nextStep = "Tap Retry to refresh the link and resume from the last saved chunk, or update the URL."
                     )
                 }
                 throwable.statusCode >= 500 -> FormattedDownloadError(

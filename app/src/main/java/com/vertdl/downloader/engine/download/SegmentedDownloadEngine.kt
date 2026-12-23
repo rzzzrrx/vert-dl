@@ -22,6 +22,7 @@ import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -193,8 +194,21 @@ class HostProfileTracker(
             "rapidgator",
             "nitroflare",
             "krakenfiles",
-            "bilivideo"
+            "bilivideo",
+            "drive.usercontent.google",
+            "docs.googleusercontent"
         )
+
+        /** Hosts that answer bursts of parallel range requests with a temporary HTTP 403. */
+        private val SOFT_FORBIDDEN_HOST_TOKENS = listOf(
+            "drive.usercontent.google",
+            "docs.googleusercontent"
+        )
+
+        fun isSoftForbiddenHost(host: String?): Boolean {
+            val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+            return SOFT_FORBIDDEN_HOST_TOKENS.any { token -> normalized.contains(token) }
+        }
 
         fun extractHost(url: String): String? =
             runCatching { URI(url).host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } }.getOrNull()
@@ -226,7 +240,9 @@ internal class ChunkHttpException(
     val statusCode: Int,
     val retryAfterMs: Long?,
     message: String,
-    val errorCode: String? = null
+    val errorCode: String? = null,
+    /** True when this 403 may just be throttling (see [HostProfileTracker.isSoftForbiddenHost]). */
+    val isSoftForbidden: Boolean = false
 ) : IOException(message) {
     val isRateLimited: Boolean get() = statusCode == 429
     val isThrottled: Boolean
@@ -234,6 +250,7 @@ internal class ChunkHttpException(
             statusCode == 503 ||
             statusCode == 420 ||
             statusCode == 509 ||
+            isSoftForbidden ||
             (statusCode == 403 && errorCode == "max_concurrent_downloads")
     val isRetryable: Boolean get() = isThrottled || statusCode == 408 || statusCode >= 500
 }
@@ -299,6 +316,7 @@ class SegmentedDownloadEngine(
         const val BLOCK_ALIGN_BYTES = 4096L               // 4 KB aligned (also multiple of 16 for AES-CTR)
         const val BUFFER_SIZE = 64 * 1024                 // 64 KB socket read buffer
         const val MAX_CHUNK_RETRIES = 5
+        const val MAX_SOFT_FORBIDDEN_RETRIES = 3
         const val BASE_BACKOFF_MS = 1000L
         internal const val SPEED_WINDOW_MS = 3000L
         private const val PROGRESS_INTERVAL_MS = 400L
@@ -307,6 +325,7 @@ class SegmentedDownloadEngine(
         private const val SCALE_CLIMB_NUMERATOR = 108L
         private const val SCALE_CLIMB_DENOMINATOR = 100L
         private val HTTP1_FALLBACK_STATUS_CODES = setOf(403, 421, 426, 505)
+        private val CONTENT_RANGE_REGEX = Regex("""bytes\s+(\d+)-\d+/(\d+|\*)""", RegexOption.IGNORE_CASE)
         private val JSON_VALUE_FIELD_REGEX = Regex("\"value\"\\s*:\\s*\"([^\"]+)\"")
         private val JSON_MESSAGE_FIELD_REGEX = Regex("\"message\"\\s*:\\s*\"([^\"]+)\"")
 
@@ -575,6 +594,10 @@ class SegmentedDownloadEngine(
             return@coroutineScope
         }
 
+        // Saved chunk progress is only trustworthy while the pre-allocated partial file still exists.
+        // If it was removed, setLength() below would recreate it as zeros that look "downloaded".
+        val partialFileIntact = outputFile.length() == totalBytes
+
         // Pre-allocate exact target size (Zero-Merge architecture)
         RandomAccessFile(outputFile, "rw").use { raf ->
             if (raf.length() != totalBytes) {
@@ -645,7 +668,7 @@ class SegmentedDownloadEngine(
         var initialWorkerTarget = maxWorkers
         var adaptiveCap = maxWorkers
 
-        val hasValidResume = existingChunks.isNotEmpty() && existingChunks.sumOf { it.totalLength } == totalBytes
+        val hasValidResume = partialFileIntact && existingChunks.isNotEmpty() && existingChunks.sumOf { it.totalLength } == totalBytes
         if (hasValidResume) {
             chunkList.addAll(existingChunks.map { it.copy(active = false) })
             if (isAutoMode) {
@@ -1076,18 +1099,25 @@ class SegmentedDownloadEngine(
                 }
                 val isNonRetryableHttp = ioe is ChunkHttpException && !ioe.isRetryable
                 if (ioe is ChunkHttpException && ioe.isThrottled) {
+                    val nowMs = System.currentTimeMillis()
                     val cooldownMs = maxOf(THROTTLE_COOLDOWN_MS, ioe.retryAfterMs ?: 0L)
-                    throttleCooldownUntilMs.set(System.currentTimeMillis() + cooldownMs)
+                    val previousCooldownUntilMs = throttleCooldownUntilMs.getAndSet(nowMs + cooldownMs)
                     rateLimitHits.incrementAndGet()
-                    val reduced = targetConcurrency.updateAndGet { cur ->
-                        if (cur > 1) (cur / 2).coerceAtLeast(1) else 1
+                    // A soft 403 may also mean the link expired, which fails every worker at once.
+                    // Count such a burst once and don't remember it against the host.
+                    if (!ioe.isSoftForbidden || nowMs >= previousCooldownUntilMs) {
+                        val reduced = targetConcurrency.updateAndGet { cur ->
+                            if (cur > 1) (cur / 2).coerceAtLeast(1) else 1
+                        }
+                        adaptiveMaxWorkers.updateAndGet { cap -> minOf(cap, reduced) }
+                        if (!ioe.isSoftForbidden) {
+                            hostProfileTracker.recordThrottle(host, reduced)
+                        }
                     }
-                    adaptiveMaxWorkers.updateAndGet { cap -> minOf(cap, reduced) }
-                    hostProfileTracker.recordThrottle(host, reduced)
                 }
 
                 attempt++
-                if (isNonRetryableHttp || attempt > MAX_CHUNK_RETRIES) {
+                if (isNonRetryableHttp || attempt > maxRetriesFor(ioe)) {
                     // Defer this bad chunk instead of throwing and cancelling healthy sibling chunks
                     chunkMutex.withLock {
                         deferredChunkIds.add(assigned.id)
@@ -1157,9 +1187,13 @@ class SegmentedDownloadEngine(
                         statusCode = resp.code,
                         retryAfterMs = retryAfterMs,
                         message = detailMessage,
-                        errorCode = apiCode
+                        errorCode = apiCode,
+                        isSoftForbidden = resp.code == 403 && apiCode == null &&
+                            HostProfileTracker.isSoftForbiddenHost(resp.request.url.host)
                     )
                 }
+                // The target file is pre-allocated, so its length is the expected remote size
+                ensureResponseMatchesRange(resp, cursor, expectedTotalBytes = outputFile.length())
                 val stream = resp.body?.byteStream()
                     ?: throw IOException("Empty body on chunk ${initialChunk.id}")
 
@@ -1248,6 +1282,44 @@ class SegmentedDownloadEngine(
         }
     }
 
+    private fun maxRetriesFor(error: IOException): Int =
+        if (error is ChunkHttpException && error.isSoftForbidden) MAX_SOFT_FORBIDDEN_RETRIES else MAX_CHUNK_RETRIES
+
+    /**
+     * Rejects successful responses that don't carry the bytes requested at [offset]: servers that
+     * ignore `Range` (HTTP 200 from byte 0), HTML interstitials, or a remote file whose size changed.
+     * Writing those at [offset] would silently corrupt the target file.
+     */
+    private fun ensureResponseMatchesRange(resp: Response, offset: Long, expectedTotalBytes: Long) {
+        if (resp.code == 206) {
+            val match = resp.header("Content-Range")?.let { CONTENT_RANGE_REGEX.find(it) } ?: return
+            val start = match.groupValues[1].toLongOrNull()
+            val total = match.groupValues[2].toLongOrNull()
+            if (start != null && start != offset) {
+                throw IOException("Server returned bytes from offset $start instead of $offset")
+            }
+            if (total != null && total != expectedTotalBytes) {
+                throw IOException("File changed on server: expected $expectedTotalBytes bytes, now $total")
+            }
+            return
+        }
+
+        val isHtml = resp.header("Content-Type")?.contains("text/html", ignoreCase = true) == true
+        if (isHtml && HostProfileTracker.isSoftForbiddenHost(resp.request.url.host)) {
+            throw ChunkHttpException(
+                statusCode = 403,
+                retryAfterMs = null,
+                message = "Host returned a web page instead of file data",
+                isSoftForbidden = true
+            )
+        }
+        val bodyLength = resp.body?.contentLength() ?: -1L
+        val isWholeFile = bodyLength < 0L || bodyLength == expectedTotalBytes
+        if (offset != 0L || !isWholeFile) {
+            throw IOException("Server ignored the range request at offset $offset (HTTP ${resp.code})")
+        }
+    }
+
     private suspend fun downloadSingleStream(
         activeClient: OkHttpClient,
         directUrl: String,
@@ -1279,7 +1351,7 @@ class SegmentedDownloadEngine(
             } catch (ioe: IOException) {
                 val isNonRetryable = ioe is ChunkHttpException && !ioe.isRetryable
                 attempt++
-                if (isNonRetryable || attempt > MAX_CHUNK_RETRIES) throw ioe
+                if (isNonRetryable || attempt > maxRetriesFor(ioe)) throw ioe
                 val retryAfterMs = (ioe as? ChunkHttpException)?.retryAfterMs
                 backoffDelayFn(computeBackoffMs(attempt, retryAfterMs))
             }
@@ -1332,7 +1404,9 @@ class SegmentedDownloadEngine(
                         statusCode = resp.code,
                         retryAfterMs = retryAfterMs,
                         message = detailMessage,
-                        errorCode = apiCode
+                        errorCode = apiCode,
+                        isSoftForbidden = resp.code == 403 && apiCode == null &&
+                            HostProfileTracker.isSoftForbiddenHost(resp.request.url.host)
                     )
                 }
                 val total = knownTotalBytes.takeIf { it > 0L }

@@ -82,6 +82,7 @@ object BatchUrlParser {
             LinkResolver.isMegaUrl(trimmed) -> SourceType.MEGA
             LinkResolver.isGoFileUrl(trimmed) -> SourceType.GOFILE
             LinkResolver.isPixeldrainUrl(trimmed) -> SourceType.PIXELDRAIN
+            LinkResolver.isGoogleDriveUrl(trimmed) -> SourceType.GDRIVE
             isBilibiliUrl(trimmed) || LinkResolver.isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH

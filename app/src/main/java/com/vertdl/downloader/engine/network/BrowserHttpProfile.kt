@@ -210,6 +210,9 @@ class BrowserHeaderInterceptor(
         val isMobileUa = !isDesktopUa
         val requestHost = original.url.host.lowercase()
         val isPixeldrain = isPixeldrainHost(requestHost)
+        // Google Drive answers cross-site "cors" requests with HTTP 403, whatever the file's permissions
+        val isGoogleDownload = isGoogleDownloadHost(requestHost)
+        val isNavigation = isPixeldrain || isGoogleDownload
         val refererHost = original.header("Referer")?.let { ref ->
             runCatching { java.net.URI(ref).host?.lowercase() }.getOrNull()
         }
@@ -243,14 +246,15 @@ class BrowserHeaderInterceptor(
             builder.header("Sec-CH-UA-Platform", if (isMobileUa) "\"Android\"" else "\"Linux\"")
         }
         if (original.header("Sec-Fetch-Dest") == null) {
-            builder.header("Sec-Fetch-Dest", if (isPixeldrain) "document" else "empty")
+            builder.header("Sec-Fetch-Dest", if (isNavigation) "document" else "empty")
         }
         if (original.header("Sec-Fetch-Mode") == null) {
-            builder.header("Sec-Fetch-Mode", if (isPixeldrain) "navigate" else "cors")
+            builder.header("Sec-Fetch-Mode", if (isNavigation) "navigate" else "cors")
         }
         if (original.header("Sec-Fetch-Site") == null) {
             val secFetchSite = when {
                 isPixeldrain || isSameOriginReferer -> "same-origin"
+                isGoogleDownload -> "none"
                 else -> "cross-site"
             }
             builder.header("Sec-Fetch-Site", secFetchSite)
@@ -262,6 +266,14 @@ class BrowserHeaderInterceptor(
     companion object {
         private val CHROME_MAJOR_REGEX = Regex("""Chrome/(\d+)""")
         private val PIXELDRAIN_DOMAINS = setOf("pixeldrain.com", "pixeldrain.net", "pixeldrain.dev", "pixeldrain.eu")
+
+        internal fun isGoogleDownloadHost(host: String?): Boolean {
+            val normalized = host?.trim()?.lowercase() ?: return false
+            return normalized == "drive.google.com" ||
+                normalized == "docs.google.com" ||
+                normalized == "drive.usercontent.google.com" ||
+                normalized.endsWith(".googleusercontent.com")
+        }
 
         internal fun isPixeldrainHost(host: String?): Boolean {
             val normalized = host?.trim()?.lowercase()?.removePrefix("www.") ?: return false
