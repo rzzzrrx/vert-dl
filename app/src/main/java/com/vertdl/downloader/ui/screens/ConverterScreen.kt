@@ -62,6 +62,8 @@ import com.vertdl.downloader.data.model.DownloadStatus
 import com.vertdl.downloader.engine.StandaloneConversionState
 import com.vertdl.downloader.engine.resolver.LinkResolver
 import com.vertdl.downloader.ui.ConverterScreenState
+import com.vertdl.downloader.ui.components.ConverterHeader
+import com.vertdl.downloader.ui.components.ConverterTool
 import com.vertdl.downloader.ui.theme.LocalVertDlColors
 import com.vertdl.downloader.util.MediaStoreHelper
 import java.io.File
@@ -78,6 +80,7 @@ fun ConverterScreen(
     onBitrateChange: (Int) -> Unit,
     onDeleteOriginalChange: (Boolean) -> Unit,
     onStartConversion: () -> Unit,
+    onToolChange: (ConverterTool) -> Unit,
     onDeleteConfirmationResult: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -122,31 +125,12 @@ fun ConverterScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Calm Header
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp)
-                ) {
-                    Text(
-                        text = "Audio Converter",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Turn videos into audio, no internet needed",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                HorizontalDivider(color = vertColors.cardBorder, thickness = 1.dp)
-            }
-        }
+        ConverterHeader(
+            title = "Audio Converter",
+            subtitle = "Turn videos into audio, no internet needed",
+            selectedTool = ConverterTool.VIDEO_TO_AUDIO,
+            onToolChange = onToolChange
+        )
 
         Column(
             modifier = Modifier

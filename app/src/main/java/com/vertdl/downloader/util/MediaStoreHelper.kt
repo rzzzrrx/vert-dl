@@ -2,12 +2,15 @@ package com.vertdl.downloader.util
 
 import android.app.DownloadManager
 import android.app.RecoverableSecurityException
+import android.content.ClipData
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -39,6 +42,10 @@ object MediaStoreHelper {
 
     const val DEFAULT_DOWNLOAD_RELATIVE_PATH = "Download/vert-dl"
     const val DEFAULT_AUDIO_RELATIVE_PATH = "Download/vert-dl/Converted"
+
+    // Separate folders, so a video and an audio file with the same name don't overwrite each other
+    const val ADD_AUDIO_VIDEO_CACHE = "add_audio_video"
+    const val ADD_AUDIO_AUDIO_CACHE = "add_audio_audio"
     private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
     private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
     private const val EXPORT_BUFFER_BYTES = 1024 * 1024
@@ -84,6 +91,37 @@ object MediaStoreHelper {
         return File(context.filesDir, "vert_dl_work/Converted").apply { mkdirs() }
     }
 
+    /** Where Add Audio writes its MP4 before it is published to Download/vert-dl. */
+    fun getAddAudioOutputDir(context: Context): File {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (publicDir != null) {
+                val appDir = File(publicDir, "vert-dl")
+                if ((appDir.exists() || appDir.mkdirs()) && appDir.canWrite()) {
+                    return appDir
+                }
+            }
+        }
+        return addAudioStagingDir(context).apply { mkdirs() }
+    }
+
+    private fun addAudioStagingDir(context: Context): File =
+        File(context.filesDir, "vert_dl_work/AddAudio")
+
+    /** Removes working copies left behind when the app was killed. Only for use at startup. */
+    fun clearAddAudioFiles(context: Context) {
+        clearPickedCopies(context, ADD_AUDIO_VIDEO_CACHE)
+        clearPickedCopies(context, ADD_AUDIO_AUDIO_CACHE)
+        // Before Android 10 this folder can hold finished exports, see getAddAudioOutputDir
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            addAudioStagingDir(context).deleteRecursively()
+        }
+    }
+
+    fun clearPickedCopies(context: Context, cacheFolder: String) {
+        File(context.cacheDir, cacheFolder).deleteRecursively()
+    }
+
     fun isInternalAppWorkingFile(context: Context, file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         if (canonical.isBlank()) return false
@@ -106,6 +144,8 @@ object MediaStoreHelper {
      *
      * [checkActive] runs between copied blocks and may throw [CancellationException] to abort a long
      * copy. Whenever the copy doesn't finish, the half-written entry is removed again.
+     *
+     * [targetRelativePath] replaces the folder that is otherwise chosen from [isAudio] and [category].
      */
     fun publishToMediaStore(
         context: Context,
@@ -113,7 +153,8 @@ object MediaStoreHelper {
         mimeType: String,
         isAudio: Boolean,
         category: DownloadCategory? = null,
-        checkActive: () -> Unit = {}
+        checkActive: () -> Unit = {},
+        targetRelativePath: String? = null
     ): Uri? {
         if (!sourceFile.exists()) return null
 
@@ -131,7 +172,7 @@ object MediaStoreHelper {
 
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val relativePath = if (isAudio) {
+        val relativePath = targetRelativePath ?: if (isAudio) {
             "${Environment.DIRECTORY_DOWNLOADS}/vert-dl/Converted"
         } else {
             val sub = (category ?: DownloadCategory.OTHERS).folderName
@@ -487,7 +528,7 @@ object MediaStoreHelper {
      * `raw:` documents, or `MediaStore.MediaColumns.DATA`), avoiding an unnecessary full-file copy.
      * Falls back to copying into the app cache only when the provider path is not directly readable.
      */
-    fun copyUriToTempFile(context: Context, uri: Uri): File? {
+    fun copyUriToTempFile(context: Context, uri: Uri, cacheFolder: String = "picked_media"): File? {
         resolveDirectReadableFile(context, uri)?.let { return it }
 
         val resolver = context.contentResolver
@@ -496,7 +537,7 @@ object MediaStoreHelper {
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             } ?: "picked_media_${System.currentTimeMillis()}"
 
-        val cacheDir = File(context.cacheDir, "picked_media").apply { mkdirs() }
+        val cacheDir = File(context.cacheDir, cacheFolder).apply { mkdirs() }
         val target = File(cacheDir, displayName)
         return try {
             resolver.openInputStream(uri)?.use { input ->
@@ -550,6 +591,67 @@ object MediaStoreHelper {
         }
         return null
     }
+
+    /** Size of a published file, or 0 when it is missing or can't be opened. */
+    fun publishedSizeBytes(context: Context, uri: Uri): Long {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return uri.path?.let(::File)?.length() ?: 0L
+        }
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+        }.getOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
+    /** Name a published file ended up with. MediaStore numbers it when the wanted name was taken. */
+    fun publishedDisplayName(context: Context, uri: Uri): String? {
+        if (uri.scheme.equals("file", ignoreCase = true)) return uri.lastPathSegment
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+        }.getOrNull()
+    }
+
+    /** A still from the start of the video, turned upright, or null when it can't be decoded. */
+    fun loadVideoThumbnail(path: String, maxEdgePx: Int = 640): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val frame = retriever.getFrameAtTime(0L) ?: return null
+            val scale = maxEdgePx.toFloat() / maxOf(frame.width, frame.height)
+            if (scale >= 1f) {
+                frame
+            } else {
+                Bitmap.createScaledBitmap(
+                    frame,
+                    (frame.width * scale).toInt().coerceAtLeast(1),
+                    (frame.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    fun sharePathOrUri(context: Context, pathOrUri: String, mimeType: String): Boolean = runCatching {
+        val uri = if (pathOrUri.startsWith("content://", ignoreCase = true)) {
+            Uri.parse(pathOrUri)
+        } else {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(pathOrUri))
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(null, uri) // lets the share sheet itself read the file
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(
+            Intent.createChooser(intent, "Share with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    }.getOrDefault(false)
 
     fun openFileWithExternalApp(context: Context, file: File, mimeType: String?) {
         if (!file.exists()) return

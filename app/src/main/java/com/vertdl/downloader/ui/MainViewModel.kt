@@ -1,11 +1,14 @@
 package com.vertdl.downloader.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vertdl.downloader.VertDlApp
 import com.vertdl.downloader.data.db.DownloadTaskEntity
+import com.vertdl.downloader.data.model.AddAudioMode
+import com.vertdl.downloader.data.model.AddAudioRequest
 import com.vertdl.downloader.data.model.AudioFormat
 import com.vertdl.downloader.data.model.DownloadCategory
 import com.vertdl.downloader.data.model.MediaProbeInfo
@@ -38,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class SniffedLink(
     val url: String,
@@ -143,6 +147,60 @@ data class ConverterScreenState(
     val deleteOriginal: Boolean = false
 )
 
+data class AddAudioMedia(
+    val path: String,
+    val name: String,
+    val sourceUri: Uri,
+    val isTempCopy: Boolean,
+    val probe: MediaProbeInfo,
+    val thumbnail: Bitmap? = null
+)
+
+data class AddAudioScreenState(
+    val video: AddAudioMedia? = null,
+    val audio: AddAudioMedia? = null,
+    val isReadingVideo: Boolean = false,
+    val isReadingAudio: Boolean = false,
+    val videoError: String? = null,
+    val audioError: String? = null,
+    val selectedMode: AddAudioMode = AddAudioMode.MIX,
+    val originalVolumePercent: Int = 100,
+    val newVolumePercent: Int = 100,
+    val offsetText: String = "0",
+    val deleteOriginal: Boolean = false
+) {
+    /** Without a sound track there is nothing to mix with. */
+    val canMix: Boolean
+        get() = video == null || video.probe.audioCodec != null
+
+    val mode: AddAudioMode
+        get() = if (canMix) selectedMode else AddAudioMode.REPLACE
+
+    /** Null when the text isn't a usable number of seconds. Accepts a decimal comma. */
+    val offsetMs: Long?
+        get() {
+            if (offsetText.isBlank()) return 0L
+            return offsetText.trim().replace(',', '.').toBigDecimalOrNull()
+                ?.takeIf { it.signum() >= 0 && it < MAX_OFFSET_SECONDS }
+                ?.movePointRight(3)
+                ?.toLong()
+        }
+
+    val offsetError: String?
+        get() {
+            val ms = offsetMs ?: return "Enter the seconds as a number, like 2.5"
+            val videoMs = video?.probe?.durationMs ?: 0L
+            return if (videoMs > 0L && ms >= videoMs) "The video ends before the new audio starts" else null
+        }
+
+    val canExport: Boolean
+        get() = video != null && audio != null && !isReadingVideo && !isReadingAudio && offsetError == null
+
+    private companion object {
+        val MAX_OFFSET_SECONDS = 1_000_000.toBigDecimal()
+    }
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as VertDlApp
     private val orchestrator = app.orchestrator
@@ -176,6 +234,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _converterState = MutableStateFlow(ConverterScreenState())
     val converterState: StateFlow<ConverterScreenState> = _converterState.asStateFlow()
+
+    val addAudioExport: StateFlow<StandaloneConversionState> = orchestrator.addAudioExport
+
+    private val _addAudioState = MutableStateFlow(AddAudioScreenState())
+    val addAudioState: StateFlow<AddAudioScreenState> = _addAudioState.asStateFlow()
 
     private val _clipboardDetection = MutableStateFlow<ClipboardDetectionResult?>(null)
     val clipboardDetection: StateFlow<ClipboardDetectionResult?> = _clipboardDetection.asStateFlow()
@@ -724,6 +787,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onStandaloneDeleteConfirmationResult(approved: Boolean) {
         orchestrator.onStandaloneDeleteConfirmationResult(approved)
+    }
+
+    // Add Audio actions
+    fun pickAddAudioVideo(uri: Uri) {
+        if (addAudioExport.value.isRunning || _addAudioState.value.isReadingVideo) return
+        // Also withdraws the delete confirmation, which was given for the previous video
+        _addAudioState.update {
+            it.copy(video = null, isReadingVideo = true, videoError = null, deleteOriginal = false)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val media = readAddAudioMedia(uri, MediaStoreHelper.ADD_AUDIO_VIDEO_CACHE)
+            val usable = media?.takeIf { it.probe.videoCodec != null }
+                ?.let { it.copy(thumbnail = MediaStoreHelper.loadVideoThumbnail(it.path)) }
+            _addAudioState.update {
+                it.copy(
+                    video = usable,
+                    isReadingVideo = false,
+                    videoError = if (usable == null) "This video can't be read" else null
+                )
+            }
+        }
+    }
+
+    fun pickAddAudioAudio(uri: Uri) {
+        if (addAudioExport.value.isRunning || _addAudioState.value.isReadingAudio) return
+        _addAudioState.update { it.copy(audio = null, isReadingAudio = true, audioError = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val media = readAddAudioMedia(uri, MediaStoreHelper.ADD_AUDIO_AUDIO_CACHE)
+                ?.takeIf { it.probe.audioCodec != null }
+            _addAudioState.update {
+                it.copy(
+                    audio = media,
+                    isReadingAudio = false,
+                    audioError = if (media == null) "This audio file can't be read" else null
+                )
+            }
+        }
+    }
+
+    private suspend fun readAddAudioMedia(uri: Uri, cacheFolder: String): AddAudioMedia? = runCatching {
+        MediaStoreHelper.clearPickedCopies(app, cacheFolder)
+        val directFile = MediaStoreHelper.resolveDirectReadableFile(app, uri)
+        val file = directFile
+            ?: MediaStoreHelper.copyUriToTempFile(app, uri, cacheFolder)
+            ?: return@runCatching null
+        val probe = orchestrator.probeFile(file.absolutePath) ?: return@runCatching null
+        AddAudioMedia(
+            path = file.absolutePath,
+            name = file.name,
+            sourceUri = uri,
+            isTempCopy = directFile == null,
+            probe = probe
+        )
+    }.getOrNull()
+
+    fun updateAddAudioMode(mode: AddAudioMode) = _addAudioState.update { it.copy(selectedMode = mode) }
+
+    fun updateAddAudioOriginalVolume(percent: Int) =
+        _addAudioState.update { it.copy(originalVolumePercent = percent.coerceIn(0, 200)) }
+
+    fun updateAddAudioNewVolume(percent: Int) =
+        _addAudioState.update { it.copy(newVolumePercent = percent.coerceIn(0, 200)) }
+
+    fun updateAddAudioOffset(text: String) = _addAudioState.update { it.copy(offsetText = text) }
+
+    fun updateAddAudioDeleteOriginal(enabled: Boolean) =
+        _addAudioState.update { it.copy(deleteOriginal = enabled) }
+
+    fun startAddAudioExport() {
+        val state = _addAudioState.value
+        if (!state.canExport) return
+        val video = state.video ?: return
+        val audio = state.audio ?: return
+        orchestrator.startAddAudioExport(
+            request = AddAudioRequest(
+                videoPath = video.path,
+                audioPath = audio.path,
+                outputDir = "",
+                outputBaseName = "${File(video.name).nameWithoutExtension}_audio",
+                mode = state.mode,
+                originalVolumePercent = state.originalVolumePercent,
+                newVolumePercent = state.newVolumePercent,
+                offsetMs = state.offsetMs ?: 0L,
+                videoDurationMs = video.probe.durationMs
+            ),
+            deleteOriginal = state.deleteOriginal,
+            sourceUri = video.sourceUri,
+            isTempInputCopy = video.isTempCopy
+        )
+    }
+
+    fun cancelAddAudioExport() = orchestrator.cancelAddAudioExport()
+
+    fun onAddAudioDeleteConfirmationResult(approved: Boolean) =
+        orchestrator.onAddAudioDeleteConfirmationResult(approved)
+
+    /** Leaves the done screen with an empty form, and frees the copies of the picked files. */
+    fun finishAddAudio() {
+        _addAudioState.value = AddAudioScreenState()
+        orchestrator.clearAddAudioExport()
+        viewModelScope.launch(Dispatchers.IO) {
+            MediaStoreHelper.clearPickedCopies(app, MediaStoreHelper.ADD_AUDIO_VIDEO_CACHE)
+            MediaStoreHelper.clearPickedCopies(app, MediaStoreHelper.ADD_AUDIO_AUDIO_CACHE)
+        }
     }
 
     // Settings mutations

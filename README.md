@@ -33,6 +33,7 @@ A native Android multi-threaded download manager and offline **FFmpeg** audio st
 ### Built-in Offline FFmpeg Audio Studio
 - Powered by `ffmpeg-kit-full` 8.1.9 (Android 15 / SDK 35 & 16 KB page-size compatible) with `FFprobe` media inspection.
 - Optionally auto-converts finished video downloads (off by default) or converts any local media file to **M4A (AAC, default)**, **MP3 (LAME)**, **OPUS**, **FLAC (Lossless)**, or **WAV (PCM 16-bit)** with configurable bitrates and optional source cleanup.
+- **Add Audio** mixes a song or voice-over into a video, or replaces its sound, with separate volumes and a start offset. The picture is copied without re-encoding and saved as `<video>_audio.mp4`.
 - Exports organized outputs via `MediaStore` into `Download/vert-dl/` (`Videos`, `Musics`, `Compressed`, `Others`, and `Converted`).
 
 ### Browser Sniffer, Grabber & Utilities

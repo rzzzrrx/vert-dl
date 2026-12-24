@@ -179,5 +179,25 @@ data class MediaProbeInfo(
     val audioCodec: String?,
     val audioSampleRate: Int?,
     val audioChannels: Int?,
-    val bitrateBps: Long?
+    val bitrateBps: Long?,
+    /** Size as displayed, so a portrait phone video reads 1080 × 1920. */
+    val videoWidth: Int? = null,
+    val videoHeight: Int? = null
+)
+
+enum class AddAudioMode(val label: String) {
+    MIX("Mix"),
+    REPLACE("Replace")
+}
+
+data class AddAudioRequest(
+    val videoPath: String,
+    val audioPath: String,
+    val outputDir: String,
+    val outputBaseName: String,
+    val mode: AddAudioMode,
+    val originalVolumePercent: Int = 100,
+    val newVolumePercent: Int = 100,
+    val offsetMs: Long = 0L,
+    val videoDurationMs: Long = 0L
 )

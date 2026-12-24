@@ -55,8 +55,11 @@ class TransferForegroundService : Service() {
         scope.launch {
             combine(
                 app.orchestrator.downloads,
-                app.orchestrator.standaloneConversion
-            ) { tasks, standalone -> tasks to standalone }.collectLatest { (tasks, standalone) ->
+                app.orchestrator.standaloneConversion,
+                app.orchestrator.addAudioExport
+            ) { tasks, standalone, addAudio ->
+                Triple(tasks, standalone, addAudio)
+            }.collectLatest { (tasks, standalone, addAudio) ->
                 val active = tasks.filter {
                     it.status == DownloadStatus.DOWNLOADING ||
                         it.status == DownloadStatus.RESOLVING ||
@@ -64,7 +67,7 @@ class TransferForegroundService : Service() {
                         it.status == DownloadStatus.CONVERTING
                 }
 
-                if (active.isEmpty() && !standalone.isRunning) {
+                if (active.isEmpty() && !standalone.isRunning && !addAudio.isRunning) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return@collectLatest
@@ -78,6 +81,11 @@ class TransferForegroundService : Service() {
                         "FFmpeg Converting Local File",
                         "${standalone.inputFileName ?: "Media"} • ${standalone.statusText}",
                         (standalone.progress * 100).toInt().coerceIn(0, 100)
+                    )
+                    addAudio.isRunning -> Triple(
+                        "Adding audio to video",
+                        "${addAudio.inputFileName ?: "Video"} • ${addAudio.statusText}",
+                        (addAudio.progress * 100).toInt().coerceIn(0, 100)
                     )
                     converting != null -> Triple(
                         "FFmpeg Converting (${active.size} active)",

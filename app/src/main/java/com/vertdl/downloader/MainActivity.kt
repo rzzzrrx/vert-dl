@@ -51,6 +51,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.vertdl.downloader.ui.MainViewModel
 import com.vertdl.downloader.ui.components.AddDownloadDialog
+import com.vertdl.downloader.ui.components.ConverterTool
+import com.vertdl.downloader.ui.screens.AddAudioScreen
 import com.vertdl.downloader.ui.screens.BrowserSnifferScreen
 import com.vertdl.downloader.ui.screens.ConverterScreen
 import com.vertdl.downloader.ui.screens.DownloadsScreen
@@ -89,6 +91,8 @@ class MainActivity : ComponentActivity() {
             val browserUrl by viewModel.browserUrl.collectAsState()
             val converterState by viewModel.converterState.collectAsState()
             val standaloneConversion by viewModel.standaloneConversion.collectAsState()
+            val addAudioState by viewModel.addAudioState.collectAsState()
+            val addAudioExport by viewModel.addAudioExport.collectAsState()
             val clipboardDetection by viewModel.clipboardDetection.collectAsState()
             val proxyFeedback by viewModel.proxyFeedback.collectAsState()
             val ytDlpState by viewModel.ytDlpState.collectAsState()
@@ -102,6 +106,7 @@ class MainActivity : ComponentActivity() {
 
             VertDlTheme(darkTheme = darkTheme) {
                 var selectedTab by rememberSaveable { mutableStateOf(AppTab.DOWNLOADS) }
+                var converterTool by rememberSaveable { mutableStateOf(ConverterTool.VIDEO_TO_AUDIO) }
                 val downloadsListState = rememberLazyListState()
                 val showAddButton by rememberAddButtonVisible(downloadsListState)
 
@@ -214,18 +219,37 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             )
-                            AppTab.CONVERTER -> ConverterScreen(
-                                converterState = converterState,
-                                conversionProgress = standaloneConversion,
-                                downloadedTasks = downloads,
-                                onPickUri = viewModel::selectLocalUriForConverter,
-                                onPickExistingFile = viewModel::selectExistingFileForConverter,
-                                onFormatChange = viewModel::updateConverterFormat,
-                                onBitrateChange = viewModel::updateConverterBitrate,
-                                onDeleteOriginalChange = viewModel::updateConverterDeleteOriginal,
-                                onStartConversion = viewModel::startStandaloneConversion,
-                                onDeleteConfirmationResult = viewModel::onStandaloneDeleteConfirmationResult
-                            )
+                            AppTab.CONVERTER -> when (converterTool) {
+                                ConverterTool.VIDEO_TO_AUDIO -> ConverterScreen(
+                                    converterState = converterState,
+                                    conversionProgress = standaloneConversion,
+                                    downloadedTasks = downloads,
+                                    onPickUri = viewModel::selectLocalUriForConverter,
+                                    onPickExistingFile = viewModel::selectExistingFileForConverter,
+                                    onFormatChange = viewModel::updateConverterFormat,
+                                    onBitrateChange = viewModel::updateConverterBitrate,
+                                    onDeleteOriginalChange = viewModel::updateConverterDeleteOriginal,
+                                    onStartConversion = viewModel::startStandaloneConversion,
+                                    onToolChange = { converterTool = it },
+                                    onDeleteConfirmationResult = viewModel::onStandaloneDeleteConfirmationResult
+                                )
+                                ConverterTool.ADD_AUDIO -> AddAudioScreen(
+                                    state = addAudioState,
+                                    export = addAudioExport,
+                                    onToolChange = { converterTool = it },
+                                    onPickVideo = viewModel::pickAddAudioVideo,
+                                    onPickAudio = viewModel::pickAddAudioAudio,
+                                    onModeChange = viewModel::updateAddAudioMode,
+                                    onOriginalVolumeChange = viewModel::updateAddAudioOriginalVolume,
+                                    onNewVolumeChange = viewModel::updateAddAudioNewVolume,
+                                    onOffsetChange = viewModel::updateAddAudioOffset,
+                                    onDeleteOriginalChange = viewModel::updateAddAudioDeleteOriginal,
+                                    onExport = viewModel::startAddAudioExport,
+                                    onCancel = viewModel::cancelAddAudioExport,
+                                    onFinish = viewModel::finishAddAudio,
+                                    onDeleteConfirmationResult = viewModel::onAddAudioDeleteConfirmationResult
+                                )
+                            }
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
                                 proxyFeedback = proxyFeedback,

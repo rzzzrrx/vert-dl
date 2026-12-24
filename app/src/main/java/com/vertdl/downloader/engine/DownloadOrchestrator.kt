@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.vertdl.downloader.data.db.DownloadDao
 import com.vertdl.downloader.data.db.DownloadTaskEntity
+import com.vertdl.downloader.data.model.AddAudioRequest
 import com.vertdl.downloader.data.model.AudioConversionRequest
 import com.vertdl.downloader.data.model.AudioFormat
 import com.vertdl.downloader.data.model.ChunkSegment
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -123,6 +125,10 @@ class DownloadOrchestrator(
     private val _standaloneConversion = MutableStateFlow(StandaloneConversionState())
     val standaloneConversion: StateFlow<StandaloneConversionState> = _standaloneConversion.asStateFlow()
 
+    private val _addAudioExport = MutableStateFlow(StandaloneConversionState())
+    val addAudioExport: StateFlow<StandaloneConversionState> = _addAudioExport.asStateFlow()
+    private var addAudioJob: Job? = null
+
     private val liveProgress = MutableStateFlow<Map<String, DownloadProgressSnapshot>>(emptyMap())
 
     val downloads: Flow<List<DownloadTaskEntity>> = combine(dao.observeAll(), liveProgress) { tasks, progressMap ->
@@ -149,6 +155,7 @@ class DownloadOrchestrator(
         startupRecovery = scope.launch { recoverInterruptedTasks() }
         scope.launch {
             cleanupOrphanedStagingDirs()
+            runCatching { MediaStoreHelper.clearAddAudioFiles(context) }
             runCatching { MediaStoreHelper.deleteAbandonedExports(context, processStartedAtMs) }
         }
     }
@@ -911,17 +918,137 @@ class DownloadOrchestrator(
     }
 
     fun onStandaloneDeleteConfirmationResult(approved: Boolean) {
-        _standaloneConversion.update { current ->
-            val baseStatus = current.statusText.substringBefore(" • ")
-            current.copy(
-                pendingDeleteIntentSender = null,
-                statusText = if (approved) {
-                    "$baseStatus • Original deleted"
-                } else {
-                    "$baseStatus • Original kept"
-                }
-            )
+        _standaloneConversion.update { it.withDeleteConfirmation(approved) }
+    }
+
+    /**
+     * Exports a copy of a video with the picked audio mixed in or replacing its sound, into
+     * Download/vert-dl. Only one export runs at a time. [request] needs no output folder yet.
+     */
+    fun startAddAudioExport(
+        request: AddAudioRequest,
+        deleteOriginal: Boolean,
+        sourceUri: Uri?,
+        isTempInputCopy: Boolean
+    ) {
+        if (_addAudioExport.value.isRunning) return
+        val videoFile = File(request.videoPath)
+        // Set before launching, so a second tap can't start another export
+        _addAudioExport.value = StandaloneConversionState(
+            isRunning = true,
+            inputFileName = videoFile.name,
+            progress = 0.01f,
+            statusText = "Preparing..."
+        )
+        ensureForegroundServiceRunning()
+        var result: StandaloneConversionState? = null
+        val job = scope.launch {
+            result = try {
+                exportVideoWithAudio(request, videoFile, deleteOriginal, sourceUri, isTempInputCopy)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                StandaloneConversionState(
+                    inputFileName = videoFile.name,
+                    statusText = "Export failed",
+                    error = e.message ?: "FFmpeg export error"
+                )
+            }
         }
+        addAudioJob = job
+        // The only place that ends the running state: it also runs when the job is cancelled before it
+        // began, and never after a next export was started
+        job.invokeOnCompletion {
+            _addAudioExport.value = result ?: StandaloneConversionState(statusText = "Export cancelled")
+        }
+    }
+
+    private suspend fun exportVideoWithAudio(
+        request: AddAudioRequest,
+        videoFile: File,
+        deleteOriginal: Boolean,
+        sourceUri: Uri?,
+        isTempInputCopy: Boolean
+    ): StandaloneConversionState {
+        val exportContext = currentCoroutineContext()
+        val outFile = ffmpegConverter.addAudioToVideo(
+            request.copy(outputDir = MediaStoreHelper.getAddAudioOutputDir(context).absolutePath)
+        ) { pct, msg ->
+            _addAudioExport.update { if (it.isRunning) it.copy(progress = pct, statusText = msg) else it }
+        }
+
+        val outputBytes = outFile.length()
+        val (publishedUri, outputDurationMs) = try {
+            _addAudioExport.update { it.copy(progress = 0.99f, statusText = "Saving to Download/vert-dl...") }
+            val durationMs = probeFile(outFile.absolutePath)?.takeIf { it.videoCodec != null }?.durationMs ?: 0L
+            val uri = MediaStoreHelper.publishToMediaStore(
+                context = context,
+                sourceFile = outFile,
+                mimeType = ADD_AUDIO_MIME_TYPE,
+                isAudio = false,
+                checkActive = { exportContext.ensureActive() },
+                targetRelativePath = MediaStoreHelper.DEFAULT_DOWNLOAD_RELATIVE_PATH
+            ) ?: throw IOException("Couldn't save to Download/vert-dl. Check your free storage space.")
+            uri to durationMs
+        } catch (e: Exception) {
+            runCatching { outFile.delete() }
+            throw e
+        }
+
+        // From here on the export exists: a late cancel keeps it, but also keeps the original
+        val isPublishedCopy = publishedUri.scheme.equals("content", ignoreCase = true)
+        if (isPublishedCopy) runCatching { outFile.delete() }
+        val savedName = MediaStoreHelper.publishedDisplayName(context, publishedUri) ?: outFile.name
+        val saved = StandaloneConversionState(
+            inputFileName = videoFile.name,
+            progress = 1f,
+            statusText = "Saved $savedName",
+            outputFilePath = if (isPublishedCopy) publishedUri.toString() else outFile.absolutePath
+        )
+        if (!deleteOriginal) return saved
+        if (!exportContext.isActive) return saved.copy(statusText = "${saved.statusText} • Original kept")
+
+        val isSafeToDelete = isExportVerified(
+            savedBytes = MediaStoreHelper.publishedSizeBytes(context, publishedUri),
+            expectedBytes = outputBytes,
+            savedDurationMs = outputDurationMs,
+            sourceDurationMs = request.videoDurationMs
+        ) && (isPublishedCopy || !MediaStoreHelper.isInternalAppWorkingFile(context, outFile))
+        if (!isSafeToDelete) {
+            return saved.copy(statusText = "${saved.statusText} • Original kept, the export couldn't be verified")
+        }
+        val originalDiskFile = if (isTempInputCopy) null else videoFile
+        return when (val result = MediaStoreHelper.deleteOriginalMedia(context, originalDiskFile, sourceUri)) {
+            is MediaStoreHelper.DeleteMediaResult.Deleted ->
+                saved.copy(statusText = "${saved.statusText} • Original deleted")
+            is MediaStoreHelper.DeleteMediaResult.RequiresUserConfirmation -> saved.copy(
+                statusText = "${saved.statusText} • Confirm deleting original...",
+                pendingDeleteIntentSender = result.intentSender
+            )
+            is MediaStoreHelper.DeleteMediaResult.Failed ->
+                saved.copy(statusText = "${saved.statusText} • Could not delete original (${result.reason})")
+        }
+    }
+
+    fun cancelAddAudioExport() {
+        addAudioJob?.cancel()
+    }
+
+    /** Forgets a finished, failed or cancelled export. */
+    fun clearAddAudioExport() {
+        _addAudioExport.update { if (it.isRunning) it else StandaloneConversionState() }
+    }
+
+    fun onAddAudioDeleteConfirmationResult(approved: Boolean) {
+        _addAudioExport.update { it.withDeleteConfirmation(approved) }
+    }
+
+    private fun StandaloneConversionState.withDeleteConfirmation(approved: Boolean): StandaloneConversionState {
+        val baseStatus = statusText.substringBeforeLast(" • ")
+        return copy(
+            pendingDeleteIntentSender = null,
+            statusText = if (approved) "$baseStatus • Original deleted" else "$baseStatus • Original kept"
+        )
     }
 
     fun clearFinished() {
@@ -1720,6 +1847,20 @@ class DownloadOrchestrator(
     }
 
     companion object {
+        private const val ADD_AUDIO_MIME_TYPE = "video/mp4"
+        private const val EXPORT_DURATION_TOLERANCE_MS = 2000L
+
+        /** Guards deleting an original: the saved copy must be complete and as long as its source. */
+        internal fun isExportVerified(
+            savedBytes: Long,
+            expectedBytes: Long,
+            savedDurationMs: Long,
+            sourceDurationMs: Long
+        ): Boolean = savedBytes > 0L &&
+            savedBytes == expectedBytes &&
+            savedDurationMs > 0L &&
+            savedDurationMs >= sourceDurationMs - EXPORT_DURATION_TOLERANCE_MS
+
         private const val PROGRESS_DB_FLUSH_INTERVAL_MS = 2000L
         private const val MAX_LINK_REFRESHES_WITHOUT_PROGRESS = 2
         private const val LINK_REFRESH_BACKOFF_MS = 5000L
