@@ -17,18 +17,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Transform
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -45,7 +50,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -132,7 +139,7 @@ fun ConverterScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Offline FFmpeg extraction & transcoding",
+                        text = "Turn videos into audio, no internet needed",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -161,7 +168,7 @@ fun ConverterScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Source Media",
+                        text = "Choose a file",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -173,23 +180,22 @@ fun ConverterScreen(
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Pick Video or Audio File")
+                        Text("Browse files")
                     }
 
                     if (downloadedVideos.isNotEmpty()) {
                         Text(
-                            text = "Recent Downloaded Videos",
+                            text = "Recent videos",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        Column(modifier = Modifier.selectableGroup()) {
                             downloadedVideos.take(6).forEach { task ->
                                 val hasDirectPath = task.outputFilePath.isNotBlank() && File(task.outputFilePath).exists()
                                 val firstUri = MediaStoreHelper.parseExportedUris(task.exportedUrisJson).firstOrNull()
-                                FilterChip(
+                                RecentVideoRow(
+                                    fileName = task.fileName,
+                                    sizeBytes = maxOf(task.downloadedBytes, task.totalBytes),
                                     selected = (hasDirectPath && converterState.selectedFilePath == task.outputFilePath) ||
                                         converterState.selectedFileName == task.fileName,
                                     onClick = {
@@ -199,13 +205,6 @@ fun ConverterScreen(
                                         } else if (parsedUri != null) {
                                             onPickUri(parsedUri)
                                         }
-                                    },
-                                    label = {
-                                        Text(
-                                            text = task.fileName,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
                                     }
                                 )
                             }
@@ -219,7 +218,7 @@ fun ConverterScreen(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Text(
-                                text = "Inspecting streams with FFprobe...",
+                                text = "Reading file…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -280,33 +279,31 @@ fun ConverterScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Output Settings",
+                        text = "Save as",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
 
-                    Text("Format", style = MaterialTheme.typography.labelLarge)
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         AudioFormat.entries.forEach { fmt ->
                             FilterChip(
                                 selected = converterState.format == fmt,
                                 onClick = { onFormatChange(fmt) },
-                                label = { Text(fmt.label) }
+                                label = { Text(fmt.name) }
                             )
                         }
                     }
 
                     if (converterState.format.supportsBitrate) {
-                        Text("Bitrate", style = MaterialTheme.typography.labelLarge)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Quality (kbps)", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(96, 128, 192, 256, 320).forEach { kbps ->
                                 FilterChip(
                                     selected = converterState.bitrateKbps == kbps,
                                     onClick = { onBitrateChange(kbps) },
-                                    label = { Text("${kbps} kbps") }
+                                    label = { Text("$kbps") }
                                 )
                             }
                         }
@@ -399,6 +396,48 @@ fun ConverterScreen(
             }
 
             Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+@Composable
+private fun RecentVideoRow(
+    fileName: String,
+    sizeBytes: Long,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = if (selected) Icons.Default.CheckCircle else Icons.Default.VideoFile,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = fileName,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (sizeBytes > 0L) {
+            Text(
+                text = MediaStoreHelper.formatBytes(sizeBytes),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

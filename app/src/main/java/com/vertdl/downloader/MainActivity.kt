@@ -11,10 +11,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -49,6 +55,7 @@ import com.vertdl.downloader.ui.screens.BrowserSnifferScreen
 import com.vertdl.downloader.ui.screens.ConverterScreen
 import com.vertdl.downloader.ui.screens.DownloadsScreen
 import com.vertdl.downloader.ui.screens.SettingsScreen
+import com.vertdl.downloader.ui.screens.rememberAddButtonVisible
 import com.vertdl.downloader.ui.theme.VertDlTheme
 import com.vertdl.downloader.ui.theme.resolveDarkTheme
 import com.vertdl.downloader.util.BatchUrlParser
@@ -95,22 +102,30 @@ class MainActivity : ComponentActivity() {
 
             VertDlTheme(darkTheme = darkTheme) {
                 var selectedTab by rememberSaveable { mutableStateOf(AppTab.DOWNLOADS) }
+                val downloadsListState = rememberLazyListState()
+                val showAddButton by rememberAddButtonVisible(downloadsListState)
 
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
                     floatingActionButton = {
                         if (selectedTab == AppTab.DOWNLOADS) {
-                            FloatingActionButton(
-                                onClick = { viewModel.openAddDialog() },
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                                shape = RoundedCornerShape(16.dp),
-                                elevation = FloatingActionButtonDefaults.elevation(
-                                    defaultElevation = 2.dp,
-                                    pressedElevation = 4.dp
-                                )
+                            AnimatedVisibility(
+                                visible = showAddButton,
+                                enter = scaleIn() + fadeIn(),
+                                exit = scaleOut() + fadeOut()
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = "Add Download")
+                                FloatingActionButton(
+                                    onClick = { viewModel.openAddDialog() },
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                    shape = RoundedCornerShape(16.dp),
+                                    elevation = FloatingActionButtonDefaults.elevation(
+                                        defaultElevation = 2.dp,
+                                        pressedElevation = 4.dp
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "Add Download")
+                                }
                             }
                         }
                     },
@@ -171,6 +186,7 @@ class MainActivity : ComponentActivity() {
                         when (selectedTab) {
                             AppTab.DOWNLOADS -> DownloadsScreen(
                                 tasks = downloads,
+                                listState = downloadsListState,
                                 isDarkTheme = darkTheme,
                                 onToggleTheme = { viewModel.toggleDayNightMode(darkTheme) },
                                 clipboardDetection = clipboardDetection,
