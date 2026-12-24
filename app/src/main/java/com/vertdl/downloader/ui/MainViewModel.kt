@@ -85,6 +85,26 @@ data class AddDialogState(
     val selectedBatchUrls: List<String>
         get() = parsedBatchItems.map { it.url }.filter { it !in excludedBatchUrls }
 
+    /** Switches to another link, dropping the file name, quality and info that belonged to the old one. */
+    fun withUrl(newUrl: String): AddDialogState {
+        if (newUrl == url) return copy(probeError = null)
+        val isVideoSite = LinkResolver.isYtDlpUrl(newUrl)
+        val keepsQuality = isVideoSite && LinkResolver.isYtDlpUrl(url)
+        val checkedName = resolvedItems.firstOrNull()?.fileName
+        return copy(
+            url = newUrl,
+            isProbing = false,
+            probeError = null,
+            resolvedItems = emptyList(),
+            editableFileName = if (editableFileName == checkedName) "" else editableFileName,
+            selectedQuality = when {
+                keepsQuality && selectedQuality != null -> selectedQuality
+                isVideoSite -> YtDlpEngine.defaultQualityPresets().firstOrNull()
+                else -> null
+            }
+        )
+    }
+
     fun toCustomProxyConfigOrNull(): ProxyConfig? {
         if (proxyMode != TaskProxyMode.CUSTOM) return null
         if (customProxyType == ProxyType.AUTO) return ProxyConfig(type = ProxyType.AUTO)
@@ -302,17 +322,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         parsedBatchItems = BatchUrlParser.parseBatchItems(combined)
                     )
                 } else {
-                    val isYtDlp = LinkResolver.isYtDlpUrl(single)
-                    st.copy(
-                        url = single,
-                        probeError = null,
-                        resolvedItems = if (isYtDlp) emptyList() else st.resolvedItems,
-                        selectedQuality = if (isYtDlp && st.selectedQuality == null) {
-                            YtDlpEngine.defaultQualityPresets().firstOrNull()
-                        } else {
-                            st.selectedQuality
-                        }
-                    )
+                    st.withUrl(single)
                 }
             }
         } else {
@@ -323,7 +333,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         parsedBatchItems = BatchUrlParser.parseBatchItems(rawText)
                     )
                 } else {
-                    st.copy(url = rawText.trim(), probeError = null)
+                    st.withUrl(rawText.trim())
                 }
             }
         }
@@ -331,19 +341,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateDialogUrl(url: String) {
         val cleaned = BatchUrlParser.extractShareUrlOrKeep(url)
-        val isYtDlp = LinkResolver.isYtDlpUrl(cleaned)
-        _addDialog.update { current ->
-            current.copy(
-                url = cleaned,
-                probeError = null,
-                resolvedItems = if (isYtDlp) emptyList() else current.resolvedItems,
-                selectedQuality = when {
-                    isYtDlp && current.selectedQuality == null -> YtDlpEngine.defaultQualityPresets().firstOrNull()
-                    !isYtDlp && LinkResolver.isYtDlpUrl(current.url) -> null
-                    else -> current.selectedQuality
-                }
-            )
-        }
+        _addDialog.update { it.withUrl(cleaned) }
     }
 
     fun updateDialogProxyMode(mode: TaskProxyMode) {
@@ -510,6 +508,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val first = items.firstOrNull()
                 val isYtDlpResolved = first?.sourceType == SourceType.YTDLP
                 _addDialog.update { current ->
+                    if (current.url != state.url) return@update current
                     current.copy(
                         isProbing = false,
                         probeError = null,
@@ -524,6 +523,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { err ->
                 _addDialog.update { current ->
+                    if (current.url != state.url) return@update current
                     current.copy(
                         isProbing = false,
                         probeError = DownloadErrorFormatter.format(err).toDisplayMessage()

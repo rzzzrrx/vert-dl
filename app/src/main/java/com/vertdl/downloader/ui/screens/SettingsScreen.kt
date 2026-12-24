@@ -53,7 +53,9 @@ import com.vertdl.downloader.data.settings.AppSettings
 import com.vertdl.downloader.engine.network.ProxyUriParser
 import com.vertdl.downloader.ui.ProxyUiFeedback
 import com.vertdl.downloader.ui.YtDlpUiState
+import com.vertdl.downloader.ui.components.ConnectionsSetting
 import com.vertdl.downloader.ui.theme.LocalVertDlColors
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -173,49 +175,13 @@ fun SettingsScreen(
                         }
                     }
                 }
-                Text(
-                    text = "Day uses low-glare warm stone; Night uses calm muted slate.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
             // Download Engine
             SettingsSectionCard(title = "Download Engine") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (settings.defaultThreads <= 0) {
-                            "Connections per file: Auto"
-                        } else {
-                            "Connections per file: ${settings.defaultThreads}"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilterChip(
-                        selected = settings.defaultThreads <= 0,
-                        onClick = { onThreadsChange(0) },
-                        label = { Text("Auto") }
-                    )
-                }
-                Text(
-                    text = if (settings.defaultThreads <= 0) {
-                        "Adapts parallel connections automatically based on host speed"
-                    } else {
-                        "Manual override (tap Auto to restore automatic scaling)"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Slider(
-                    value = (if (settings.defaultThreads <= 0) 8 else settings.defaultThreads).toFloat(),
-                    onValueChange = { onThreadsChange(it.toInt().coerceIn(1, 16)) },
-                    valueRange = 1f..16f,
-                    steps = 14
+                ConnectionsSetting(
+                    threads = settings.defaultThreads,
+                    onThreadsChange = onThreadsChange
                 )
 
                 Text(
@@ -224,7 +190,7 @@ fun SettingsScreen(
                 )
                 Slider(
                     value = settings.maxConcurrentDownloads.toFloat(),
-                    onValueChange = { onMaxConcurrentChange(it.toInt()) },
+                    onValueChange = { onMaxConcurrentChange(it.roundToInt()) },
                     valueRange = 1f..6f,
                     steps = 4
                 )
@@ -268,7 +234,7 @@ fun SettingsScreen(
                 Text("Default Output Format", style = MaterialTheme.typography.labelLarge)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     AudioFormat.entries.forEach { fmt ->
                         FilterChip(
@@ -444,7 +410,7 @@ private fun GlobalProxySettingsCard(
 
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(0.dp)
         ) {
             ProxyType.entries.forEach { type ->
                 FilterChip(
