@@ -3771,7 +3771,7 @@ class EngineUnitTest {
                         .setBody(
                             """[{"f":[{"h":"Fold1234","p":"","t":1,"a":"","k":""},{"h":"Node9999","p":"Fold1234","t":0,"s":4096,"a":"$encAttrB64","k":"Fold1234:$encNodeKeyB64"}]}]"""
                         )
-                    body.contains("\"a\":\"g\"") -> MockResponse()
+                    body.contains("\"a\":\"g\"") && body.contains("\"ssl\":2") -> MockResponse()
                         .setResponseCode(200)
                         .setBody("""[{"g":"https://gfs.userstorage.mega.co.nz/dl/decrypted_stream","s":4096}]""")
                     else -> MockResponse().setResponseCode(400)
@@ -3817,7 +3817,8 @@ class EngineUnitTest {
         assertFalse(BrowserSnifferHelper.isSniffableMediaUrl("blob:https://mega.nz/1234-5678"))
 
         // Mega background traffic & blob download rewriting
-        assertTrue(BrowserSnifferHelper.isMegaBackgroundRequest("https://g.api.mega.nz/cs?id=1"))
+        assertTrue(BrowserSnifferHelper.isMegaBackgroundRequest("https://g.api.mega.co.nz/cs?id=1"))
+        assertEquals("https://g.api.mega.co.nz/cs", LinkResolver.DEFAULT_MEGA_API_URL)
         assertTrue(BrowserSnifferHelper.isMegaBackgroundRequest("https://gfs208.userstorage.mega.co.nz/dl/abc"))
         assertEquals(
             "https://mega.nz/file/AbCd1234#Key98765",

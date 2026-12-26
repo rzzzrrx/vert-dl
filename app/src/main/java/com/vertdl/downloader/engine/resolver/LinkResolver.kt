@@ -61,7 +61,7 @@ class LinkResolver(
     private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine(),
     private val goFileTokenProvider: GoFileWebsiteTokenProvider = FallbackGoFileWebsiteTokenProvider(),
     private val goFileApiBaseUrl: String = "https://api.gofile.io",
-    private val megaApiUrl: String = "https://g.api.mega.nz/cs",
+    private val megaApiUrl: String = DEFAULT_MEGA_API_URL,
     private val cookieProvider: (String) -> String? = { null },
     private val pixeldrainApiBaseUrlOverride: String? = null,
     private val googleDriveDownloadUrl: String = "https://drive.usercontent.google.com/download"
@@ -252,6 +252,7 @@ class LinkResolver(
             addJsonObject {
                 put("a", "g")
                 put("g", 1)
+                put("ssl", 2)
                 put("p", fileId)
             }
         }.toString()
@@ -427,6 +428,7 @@ class LinkResolver(
                     addJsonObject {
                         put("a", "g")
                         put("g", 1)
+                        put("ssl", 2)
                         put("n", fn.handle)
                     }
                 }
@@ -1592,6 +1594,9 @@ class LinkResolver(
         private const val MAX_GOFILE_FOLDER_DEPTH = 3
         private const val MAX_GOFILE_FILES = 200
         private const val MAX_MEGA_FOLDER_FILES = 200
+
+        /** Mega serves its API from mega.co.nz only; g.api.mega.nz does not exist in DNS. */
+        internal const val DEFAULT_MEGA_API_URL = "https://g.api.mega.co.nz/cs"
         private const val MAX_PIXELDRAIN_LIST_FILES = 200
 
         private val PIXELDRAIN_DOMAINS = setOf(
