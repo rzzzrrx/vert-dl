@@ -13,6 +13,7 @@ import com.vertdl.downloader.data.model.AddAudioRequest
 import com.vertdl.downloader.data.model.AudioConversionRequest
 import com.vertdl.downloader.data.model.AudioFormat
 import com.vertdl.downloader.data.model.ChunkSegment
+import com.vertdl.downloader.data.model.CombineAudioRequest
 import com.vertdl.downloader.data.model.DownloadCategory
 import com.vertdl.downloader.data.model.DownloadStatus
 import com.vertdl.downloader.data.model.MediaProbeInfo
@@ -129,6 +130,10 @@ class DownloadOrchestrator(
     val addAudioExport: StateFlow<StandaloneConversionState> = _addAudioExport.asStateFlow()
     private var addAudioJob: Job? = null
 
+    private val _combineAudioExport = MutableStateFlow(StandaloneConversionState())
+    val combineAudioExport: StateFlow<StandaloneConversionState> = _combineAudioExport.asStateFlow()
+    private var combineAudioJob: Job? = null
+
     private val liveProgress = MutableStateFlow<Map<String, DownloadProgressSnapshot>>(emptyMap())
 
     val downloads: Flow<List<DownloadTaskEntity>> = combine(dao.observeAll(), liveProgress) { tasks, progressMap ->
@@ -156,6 +161,7 @@ class DownloadOrchestrator(
         scope.launch {
             cleanupOrphanedStagingDirs()
             runCatching { MediaStoreHelper.clearAddAudioFiles(context) }
+            runCatching { MediaStoreHelper.clearCombineAudioFiles(context) }
             runCatching { MediaStoreHelper.deleteAbandonedExports(context, processStartedAtMs) }
         }
     }
@@ -933,10 +939,20 @@ class DownloadOrchestrator(
     ) {
         if (_addAudioExport.value.isRunning) return
         val videoFile = File(request.videoPath)
+        addAudioJob = launchExport(_addAudioExport, videoFile.name) {
+            exportVideoWithAudio(request, videoFile, deleteOriginal, sourceUri, isTempInputCopy)
+        }
+    }
+
+    private fun launchExport(
+        state: MutableStateFlow<StandaloneConversionState>,
+        inputFileName: String,
+        export: suspend () -> StandaloneConversionState
+    ): Job {
         // Set before launching, so a second tap can't start another export
-        _addAudioExport.value = StandaloneConversionState(
+        state.value = StandaloneConversionState(
             isRunning = true,
-            inputFileName = videoFile.name,
+            inputFileName = inputFileName,
             progress = 0.01f,
             statusText = "Preparing..."
         )
@@ -944,23 +960,23 @@ class DownloadOrchestrator(
         var result: StandaloneConversionState? = null
         val job = scope.launch {
             result = try {
-                exportVideoWithAudio(request, videoFile, deleteOriginal, sourceUri, isTempInputCopy)
+                export()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 StandaloneConversionState(
-                    inputFileName = videoFile.name,
+                    inputFileName = inputFileName,
                     statusText = "Export failed",
                     error = e.message ?: "FFmpeg export error"
                 )
             }
         }
-        addAudioJob = job
         // The only place that ends the running state: it also runs when the job is cancelled before it
         // began, and never after a next export was started
         job.invokeOnCompletion {
-            _addAudioExport.value = result ?: StandaloneConversionState(statusText = "Export cancelled")
+            state.value = result ?: StandaloneConversionState(statusText = "Export cancelled")
         }
+        return job
     }
 
     private suspend fun exportVideoWithAudio(
@@ -1041,6 +1057,67 @@ class DownloadOrchestrator(
 
     fun onAddAudioDeleteConfirmationResult(approved: Boolean) {
         _addAudioExport.update { it.withDeleteConfirmation(approved) }
+    }
+
+    /**
+     * Makes one audio file out of the two picked ones, in Download/vert-dl/Converted. The picked files
+     * stay as they are. Only one export runs at a time. [request] needs no output folder yet.
+     */
+    fun startCombineAudioExport(request: CombineAudioRequest) {
+        if (_combineAudioExport.value.isRunning) return
+        val inputNames = "${File(request.first.path).name} + ${File(request.second.path).name}"
+        combineAudioJob = launchExport(_combineAudioExport, inputNames) {
+            exportCombinedAudio(request, inputNames)
+        }
+    }
+
+    private suspend fun exportCombinedAudio(
+        request: CombineAudioRequest,
+        inputNames: String
+    ): StandaloneConversionState {
+        val exportContext = currentCoroutineContext()
+        val outFile = ffmpegConverter.combineAudio(
+            request.copy(outputDir = MediaStoreHelper.getCombineAudioOutputDir(context).absolutePath)
+        ) { pct, msg ->
+            _combineAudioExport.update { if (it.isRunning) it.copy(progress = pct, statusText = msg) else it }
+        }
+        val publishedUri = try {
+            _combineAudioExport.update {
+                it.copy(progress = 0.99f, statusText = "Saving to ${MediaStoreHelper.CONVERTED_RELATIVE_PATH}...")
+            }
+            MediaStoreHelper.publishToMediaStore(
+                context = context,
+                sourceFile = outFile,
+                mimeType = request.format.mimeType,
+                isAudio = true,
+                checkActive = { exportContext.ensureActive() },
+                targetRelativePath = MediaStoreHelper.CONVERTED_RELATIVE_PATH
+            ) ?: throw IOException(
+                "Couldn't save to ${MediaStoreHelper.CONVERTED_RELATIVE_PATH}. Check your free storage space."
+            )
+        } catch (e: Exception) {
+            runCatching { outFile.delete() }
+            throw e
+        }
+
+        val isPublishedCopy = publishedUri.scheme.equals("content", ignoreCase = true)
+        if (isPublishedCopy) runCatching { outFile.delete() }
+        val savedName = MediaStoreHelper.publishedDisplayName(context, publishedUri) ?: outFile.name
+        return StandaloneConversionState(
+            inputFileName = inputNames,
+            progress = 1f,
+            statusText = "Saved $savedName",
+            outputFilePath = if (isPublishedCopy) publishedUri.toString() else outFile.absolutePath
+        )
+    }
+
+    fun cancelCombineAudioExport() {
+        combineAudioJob?.cancel()
+    }
+
+    /** Forgets a finished, failed or cancelled export. */
+    fun clearCombineAudioExport() {
+        _combineAudioExport.update { if (it.isRunning) it else StandaloneConversionState() }
     }
 
     private fun StandaloneConversionState.withDeleteConfirmation(approved: Boolean): StandaloneConversionState {

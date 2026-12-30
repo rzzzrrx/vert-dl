@@ -10,6 +10,9 @@ import com.vertdl.downloader.data.db.DownloadTaskEntity
 import com.vertdl.downloader.data.model.AddAudioMode
 import com.vertdl.downloader.data.model.AddAudioRequest
 import com.vertdl.downloader.data.model.AudioFormat
+import com.vertdl.downloader.data.model.CombineAudioInput
+import com.vertdl.downloader.data.model.CombineAudioMode
+import com.vertdl.downloader.data.model.CombineAudioRequest
 import com.vertdl.downloader.data.model.DownloadCategory
 import com.vertdl.downloader.data.model.MediaProbeInfo
 import com.vertdl.downloader.data.model.ProtocolDownloadConfig
@@ -42,6 +45,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.UUID
 
 data class SniffedLink(
     val url: String,
@@ -201,6 +205,51 @@ data class AddAudioScreenState(
     }
 }
 
+/** One of the two files of Combine Audio. */
+data class CombineAudioSlot(
+    val media: AddAudioMedia? = null,
+    val isReading: Boolean = false,
+    val error: String? = null,
+    val volumePercent: Int = 100
+)
+
+data class CombineAudioScreenState(
+    val first: CombineAudioSlot = CombineAudioSlot(),
+    val second: CombineAudioSlot = CombineAudioSlot(),
+    val mode: CombineAudioMode = CombineAudioMode.JOIN,
+    /** Null until the user picks one, then [suggestedFormat] no longer applies. */
+    val selectedFormat: AudioFormat? = null,
+    val bitrateKbps: Int = 320
+) {
+    /** Lossless when a picked file is lossless, else what both already use, so little quality is lost. */
+    val suggestedFormat: AudioFormat
+        get() {
+            val codecs = listOfNotNull(first.media, second.media).map { it.probe.audioCodec.orEmpty().lowercase() }
+            if (codecs.any { it in LOSSLESS_CODECS || it.startsWith("pcm_") }) return AudioFormat.FLAC
+            return when (codecs.distinct().singleOrNull()) {
+                "mp3" -> AudioFormat.MP3
+                "opus" -> AudioFormat.OPUS
+                else -> AudioFormat.M4A
+            }
+        }
+
+    val format: AudioFormat
+        get() = selectedFormat ?: suggestedFormat
+
+    val isReading: Boolean
+        get() = first.isReading || second.isReading
+
+    val canCombine: Boolean
+        get() = first.media != null && second.media != null && !isReading
+
+    fun updateSlot(isFirst: Boolean, change: (CombineAudioSlot) -> CombineAudioSlot): CombineAudioScreenState =
+        if (isFirst) copy(first = change(first)) else copy(second = change(second))
+
+    private companion object {
+        val LOSSLESS_CODECS = setOf("flac", "alac", "ape", "wavpack", "tta", "tak", "mlp", "truehd")
+    }
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as VertDlApp
     private val orchestrator = app.orchestrator
@@ -239,6 +288,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _addAudioState = MutableStateFlow(AddAudioScreenState())
     val addAudioState: StateFlow<AddAudioScreenState> = _addAudioState.asStateFlow()
+
+    val combineAudioExport: StateFlow<StandaloneConversionState> = orchestrator.combineAudioExport
+
+    private val _combineAudioState = MutableStateFlow(CombineAudioScreenState())
+    val combineAudioState: StateFlow<CombineAudioScreenState> = _combineAudioState.asStateFlow()
 
     private val _clipboardDetection = MutableStateFlow<ClipboardDetectionResult?>(null)
     val clipboardDetection: StateFlow<ClipboardDetectionResult?> = _clipboardDetection.asStateFlow()
@@ -826,6 +880,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Empties [cacheFolder] first, so it may only hold copies that the new pick replaces. */
     private suspend fun readAddAudioMedia(uri: Uri, cacheFolder: String): AddAudioMedia? = runCatching {
         MediaStoreHelper.clearPickedCopies(app, cacheFolder)
         val directFile = MediaStoreHelper.resolveDirectReadableFile(app, uri)
@@ -890,6 +945,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             MediaStoreHelper.clearPickedCopies(app, MediaStoreHelper.ADD_AUDIO_VIDEO_CACHE)
             MediaStoreHelper.clearPickedCopies(app, MediaStoreHelper.ADD_AUDIO_AUDIO_CACHE)
+        }
+    }
+
+    // Combine Audio actions
+    fun pickCombineAudio(isFirst: Boolean, uri: Uri) {
+        val state = _combineAudioState.value
+        val slot = if (isFirst) state.first else state.second
+        if (combineAudioExport.value.isRunning || slot.isReading) return
+        _combineAudioState.update { current ->
+            current.updateSlot(isFirst) { it.copy(media = null, isReading = true, error = null) }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            slot.media?.let(::deletePickedCopy)
+            // Each pick gets its own folder: the files can trade places or have the same name
+            val folder = "${MediaStoreHelper.COMBINE_AUDIO_CACHE}/${UUID.randomUUID()}"
+            val media = readAddAudioMedia(uri, folder)
+            val usable = media?.takeIf { it.probe.audioCodec != null }
+            if (usable == null) MediaStoreHelper.clearPickedCopies(app, folder)
+            _combineAudioState.update { current ->
+                current.updateSlot(isFirst) {
+                    it.copy(
+                        media = usable,
+                        isReading = false,
+                        error = if (usable == null) "This audio file can't be read" else null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun deletePickedCopy(media: AddAudioMedia) {
+        if (media.isTempCopy) File(media.path).parentFile?.deleteRecursively()
+    }
+
+    fun swapCombineAudio() = _combineAudioState.update {
+        if (it.isReading) it else it.copy(first = it.second, second = it.first)
+    }
+
+    fun updateCombineAudioVolume(isFirst: Boolean, percent: Int) = _combineAudioState.update { state ->
+        state.updateSlot(isFirst) { it.copy(volumePercent = percent.coerceIn(0, 200)) }
+    }
+
+    fun updateCombineAudioMode(mode: CombineAudioMode) = _combineAudioState.update { it.copy(mode = mode) }
+
+    fun updateCombineAudioFormat(format: AudioFormat) =
+        _combineAudioState.update { it.copy(selectedFormat = format) }
+
+    fun updateCombineAudioBitrate(kbps: Int) = _combineAudioState.update { it.copy(bitrateKbps = kbps) }
+
+    fun startCombineAudioExport() {
+        val state = _combineAudioState.value
+        if (!state.canCombine) return
+        val first = state.first.media ?: return
+        val second = state.second.media ?: return
+        orchestrator.startCombineAudioExport(
+            CombineAudioRequest(
+                first = CombineAudioInput(first.path, first.probe, state.first.volumePercent),
+                second = CombineAudioInput(second.path, second.probe, state.second.volumePercent),
+                outputDir = "",
+                outputBaseName = "${File(first.name).nameWithoutExtension}_combined",
+                mode = state.mode,
+                format = state.format,
+                bitrateKbps = state.bitrateKbps
+            )
+        )
+    }
+
+    fun cancelCombineAudioExport() = orchestrator.cancelCombineAudioExport()
+
+    /** Leaves the done screen with an empty form, and frees the copies of the picked files. */
+    fun finishCombineAudio() {
+        _combineAudioState.value = CombineAudioScreenState()
+        orchestrator.clearCombineAudioExport()
+        viewModelScope.launch(Dispatchers.IO) {
+            MediaStoreHelper.clearPickedCopies(app, MediaStoreHelper.COMBINE_AUDIO_CACHE)
         }
     }
 

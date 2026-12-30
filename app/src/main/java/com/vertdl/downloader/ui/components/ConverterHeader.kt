@@ -2,7 +2,8 @@ package com.vertdl.downloader.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.FilterChip
@@ -17,10 +18,12 @@ import com.vertdl.downloader.ui.theme.LocalVertDlColors
 
 enum class ConverterTool(val label: String) {
     VIDEO_TO_AUDIO("Video to audio"),
-    ADD_AUDIO("Add audio")
+    ADD_AUDIO("Add audio"),
+    COMBINE_AUDIO("Combine audio")
 }
 
 /** Title of a tool in the Converter tab, with the switch between the tools. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConverterHeader(
     title: String,
@@ -48,7 +51,7 @@ fun ConverterHeader(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ConverterTool.entries.forEach { tool ->
                         FilterChip(
                             selected = tool == selectedTool,

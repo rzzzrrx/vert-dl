@@ -10,8 +10,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,7 +34,6 @@ import androidx.compose.material.icons.filled.Transform
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -62,13 +59,13 @@ import com.vertdl.downloader.data.model.DownloadStatus
 import com.vertdl.downloader.engine.StandaloneConversionState
 import com.vertdl.downloader.engine.resolver.LinkResolver
 import com.vertdl.downloader.ui.ConverterScreenState
+import com.vertdl.downloader.ui.components.AudioFormatPicker
 import com.vertdl.downloader.ui.components.ConverterHeader
 import com.vertdl.downloader.ui.components.ConverterTool
 import com.vertdl.downloader.ui.theme.LocalVertDlColors
 import com.vertdl.downloader.util.MediaStoreHelper
 import java.io.File
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConverterScreen(
     converterState: ConverterScreenState,
@@ -268,30 +265,12 @@ fun ConverterScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
 
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AudioFormat.entries.forEach { fmt ->
-                            FilterChip(
-                                selected = converterState.format == fmt,
-                                onClick = { onFormatChange(fmt) },
-                                label = { Text(fmt.name) }
-                            )
-                        }
-                    }
-
-                    if (converterState.format.supportsBitrate) {
-                        Text("Quality (kbps)", style = MaterialTheme.typography.labelLarge)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(96, 128, 192, 256, 320).forEach { kbps ->
-                                FilterChip(
-                                    selected = converterState.bitrateKbps == kbps,
-                                    onClick = { onBitrateChange(kbps) },
-                                    label = { Text("$kbps") }
-                                )
-                            }
-                        }
-                    }
+                    AudioFormatPicker(
+                        format = converterState.format,
+                        bitrateKbps = converterState.bitrateKbps,
+                        onFormatChange = onFormatChange,
+                        onBitrateChange = onBitrateChange
+                    )
 
                     HorizontalDivider(color = vertColors.cardBorder, thickness = 1.dp)
 
