@@ -46,6 +46,8 @@ object MediaStoreHelper {
     // Separate folders, so a video and an audio file with the same name don't overwrite each other
     const val ADD_AUDIO_VIDEO_CACHE = "add_audio_video"
     const val ADD_AUDIO_AUDIO_CACHE = "add_audio_audio"
+    const val COMBINE_AUDIO_CACHE = "combine_audio"
+    const val CONVERTED_RELATIVE_PATH = "$DEFAULT_DOWNLOAD_RELATIVE_PATH/Converted"
     private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
     private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
     private const val EXPORT_BUFFER_BYTES = 1024 * 1024
@@ -89,6 +91,23 @@ object MediaStoreHelper {
             }
         }
         return File(context.filesDir, "vert_dl_work/Converted").apply { mkdirs() }
+    }
+
+    /** Where Combine Audio writes its file before it is published to Download/vert-dl/Converted. */
+    fun getCombineAudioOutputDir(context: Context): File =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            getAppAudioDir(context)
+        } else {
+            combineAudioStagingDir(context).apply { mkdirs() }
+        }
+
+    private fun combineAudioStagingDir(context: Context): File =
+        File(context.filesDir, "vert_dl_work/CombineAudio")
+
+    /** Removes working copies left behind when the app was killed. Only for use at startup. */
+    fun clearCombineAudioFiles(context: Context) {
+        clearPickedCopies(context, COMBINE_AUDIO_CACHE)
+        combineAudioStagingDir(context).deleteRecursively()
     }
 
     /** Where Add Audio writes its MP4 before it is published to Download/vert-dl. */

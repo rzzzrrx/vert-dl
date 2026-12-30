@@ -13,21 +13,23 @@ cat <<NOTES
 
 ## 📥 Download
 
-| File | Use it for | Size |
-| :--- | :--- | ---: |
-| $(link vert-dl-release.apk) | **Everyday use (recommended)** | $(size vert-dl-release.apk) |
-| $(link vert-dl-debug.apk) | Testing and troubleshooting. Installs as a separate app | $(size vert-dl-debug.apk) |
+### 👉 $(link vert-dl-release.apk) · $(size vert-dl-release.apk)
+
+Open the file to install it, and allow installs from your browser or file manager if Android asks. It updates an older vert-dl and keeps your downloads and settings.
 
 **Requires** Android 8.0 or newer · \`arm64-v8a\`, \`armeabi-v7a\` or \`x86_64\`
 
-**To install:** download the release APK, open it, and allow installs from your browser or file manager if Android asks.
-
-## 🌐 Supported sources
+<details>
+<summary><b>🌐 Supported sources</b></summary>
 
 YouTube and Shorts · TikTok · Instagram · Facebook · Bilibili · Pixeldrain · MEGA · GoFile · Google Drive · HLS / DASH streams · direct HTTP and FTP links
 
+</details>
+
 <details>
-<summary><b>🔒 SHA-256 checksums</b></summary>
+<summary><b>🛠️ Debug build and SHA-256 checksums</b></summary>
+
+$(link vert-dl-debug.apk) · $(size vert-dl-debug.apk) · for testing and troubleshooting, installs as a separate app
 
 \`\`\`
 $(cd "$DIST" && sha256sum vert-dl-release.apk vert-dl-debug.apk)

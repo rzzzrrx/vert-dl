@@ -56,10 +56,12 @@ class TransferForegroundService : Service() {
             combine(
                 app.orchestrator.downloads,
                 app.orchestrator.standaloneConversion,
-                app.orchestrator.addAudioExport
-            ) { tasks, standalone, addAudio ->
-                Triple(tasks, standalone, addAudio)
-            }.collectLatest { (tasks, standalone, addAudio) ->
+                app.orchestrator.addAudioExport,
+                app.orchestrator.combineAudioExport
+            ) { tasks, standalone, addAudio, combineAudio ->
+                tasks to listOf(standalone, addAudio, combineAudio)
+            }.collectLatest { (tasks, conversions) ->
+                val (standalone, addAudio, combineAudio) = conversions
                 val active = tasks.filter {
                     it.status == DownloadStatus.DOWNLOADING ||
                         it.status == DownloadStatus.RESOLVING ||
@@ -67,7 +69,7 @@ class TransferForegroundService : Service() {
                         it.status == DownloadStatus.CONVERTING
                 }
 
-                if (active.isEmpty() && !standalone.isRunning && !addAudio.isRunning) {
+                if (active.isEmpty() && conversions.none { it.isRunning }) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return@collectLatest
@@ -86,6 +88,11 @@ class TransferForegroundService : Service() {
                         "Adding audio to video",
                         "${addAudio.inputFileName ?: "Video"} • ${addAudio.statusText}",
                         (addAudio.progress * 100).toInt().coerceIn(0, 100)
+                    )
+                    combineAudio.isRunning -> Triple(
+                        "Combining audio",
+                        "${combineAudio.inputFileName ?: "Audio"} • ${combineAudio.statusText}",
+                        (combineAudio.progress * 100).toInt().coerceIn(0, 100)
                     )
                     converting != null -> Triple(
                         "FFmpeg Converting (${active.size} active)",

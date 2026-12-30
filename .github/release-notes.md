@@ -3,9 +3,10 @@ Segmented multi-connection downloads, yt-dlp and HLS/DASH support, and on-device
 
 ## ✨ What's new
 
-**Add Audio**, a new tool in the Converter tab:
+**Combine Audio**, a new tool in the Converter tab that turns two audio files into one:
 
-- Mix a song or voice-over into a video, or replace its sound entirely
-- Set separate volumes and a start offset
-- The picture is copied without re-encoding, so there is no quality loss
-- Saved as `<video>_audio.mp4` in `Download/vert-dl`
+- Mix any formats: M4A, MP3, OPUS, OGG, FLAC, WAV and more
+- Play them one after the other, or at the same time like a voice over music
+- Choose the format to save as: M4A, MP3 or OPUS up to 320 kbps, or FLAC and WAV to keep the full quality
+- Set each file's volume. Mixing two loud files won't crackle
+- Your original files stay untouched. The result is saved as `<first file>_combined` in `Download/vert-dl/Converted`

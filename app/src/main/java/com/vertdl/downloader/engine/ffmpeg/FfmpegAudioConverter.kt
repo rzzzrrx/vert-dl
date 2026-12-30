@@ -9,6 +9,9 @@ import com.vertdl.downloader.data.model.AddAudioMode
 import com.vertdl.downloader.data.model.AddAudioRequest
 import com.vertdl.downloader.data.model.AudioConversionRequest
 import com.vertdl.downloader.data.model.AudioFormat
+import com.vertdl.downloader.data.model.CombineAudioInput
+import com.vertdl.downloader.data.model.CombineAudioMode
+import com.vertdl.downloader.data.model.CombineAudioRequest
 import com.vertdl.downloader.data.model.MediaProbeInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -43,7 +46,12 @@ class FfmpegAudioConverter {
             audioChannels = audioStream?.allProperties?.optInt("channels", 0)?.takeIf { it > 0 },
             bitrateBps = info.bitrate?.toLongOrNull(),
             videoWidth = if (isSideways) height else width,
-            videoHeight = if (isSideways) width else height
+            videoHeight = if (isSideways) width else height,
+            audioBitDepth = audioStream?.allProperties?.let { properties ->
+                listOf("bits_per_raw_sample", "bits_per_sample")
+                    .map { properties.optInt(it, 0) }
+                    .firstOrNull { it > 0 }
+            }
         )
     }
 
@@ -107,24 +115,62 @@ class FfmpegAudioConverter {
         request: AddAudioRequest,
         onProgress: (progress: Float, statusText: String) -> Unit
     ): File {
-        listOf(request.videoPath, request.audioPath).map(::File).forEach { input ->
+        requireReadable(request.videoPath, request.audioPath)
+        val outputFile = uniqueOutputFile(
+            File(request.outputDir).apply { mkdirs() },
+            request.outputBaseName,
+            "mp4"
+        )
+        return runToFile(
+            args = buildAddAudioArgs(request, outputFile.absolutePath),
+            outputFile = outputFile,
+            durationMs = request.videoDurationMs,
+            onProgress = onProgress,
+            describeFailure = ::describeAddAudioFailure
+        )
+    }
+
+    /** Makes one audio file out of two. Cancels, cleans up and has to be called like [addAudioToVideo]. */
+    suspend fun combineAudio(
+        request: CombineAudioRequest,
+        onProgress: (progress: Float, statusText: String) -> Unit
+    ): File {
+        requireReadable(request.first.path, request.second.path)
+        val outputFile = uniqueOutputFile(
+            File(request.outputDir).apply { mkdirs() },
+            request.outputBaseName,
+            request.format.extension
+        )
+        return runToFile(
+            args = buildCombineAudioArgs(request, outputFile.absolutePath),
+            outputFile = outputFile,
+            durationMs = request.durationMs,
+            onProgress = onProgress,
+            describeFailure = { _, tail -> "FFmpeg failed: $tail" }
+        )
+    }
+
+    private fun requireReadable(vararg paths: String) {
+        paths.map(::File).forEach { input ->
             if (!input.exists() || input.length() == 0L) {
                 throw IOException("File not found or empty: ${input.name}")
             }
         }
+    }
 
-        val outputDir = File(request.outputDir).apply { mkdirs() }
-        val outputFile = uniqueOutputFile(outputDir, request.outputBaseName, "mp4")
+    private suspend fun runToFile(
+        args: List<String>,
+        outputFile: File,
+        durationMs: Long,
+        onProgress: (progress: Float, statusText: String) -> Unit,
+        describeFailure: (log: String?, tail: String) -> String
+    ): File {
         var completed = false
         try {
-            val session = runSession(
-                buildAddAudioArgs(request, outputFile.absolutePath),
-                request.videoDurationMs,
-                onProgress
-            )
+            val session = runSession(args, durationMs, onProgress)
             completed = ReturnCode.isSuccess(session.returnCode) && outputFile.length() > 0L
             if (!completed) {
-                throw IOException(describeAddAudioFailure(session.allLogsAsString, session.tailLog()))
+                throw IOException(describeFailure(session.allLogsAsString, session.tailLog()))
             }
             return outputFile
         } finally {
@@ -284,6 +330,79 @@ class FfmpegAudioConverter {
             }
             args += outputPath
             return args
+        }
+
+        /**
+         * Both files are first brought to the same sample rate and channels, which `concat` needs.
+         * Nothing is lowered unless [CombineAudioRequest.format] can't store it. Tags and cover art
+         * are left out, because they would describe only one of the two files.
+         */
+        fun buildCombineAudioArgs(request: CombineAudioRequest, outputPath: String): List<String> {
+            val inputs = listOf(request.first, request.second)
+            val sampleRate = combinedSampleRate(request)
+            val isMono = inputs.all { it.probe.audioChannels == 1 }
+            val prepared = inputs.mapIndexed { index, input ->
+                val filters = listOfNotNull(
+                    "aresample=$sampleRate",
+                    channelFilter(input, isMono),
+                    volumeFilter(input.volumePercent).takeIf { input.volumePercent != 100 }
+                )
+                "[$index:a:0]${filters.joinToString(",")}[a$index]"
+            }
+            val combine = when (request.mode) {
+                CombineAudioMode.JOIN -> "concat=n=2:v=0:a=1"
+                // normalize=1 would halve both files and get louder once the shorter one ends
+                CombineAudioMode.MIX -> "amix=inputs=2:duration=longest:normalize=0"
+            }
+            // Two loud files together, or a raised volume, can exceed the maximum and would crackle
+            val canClip = request.mode == CombineAudioMode.MIX || inputs.any { it.volumePercent > 100 }
+            val output = if (canClip) "$combine,alimiter=limit=0.97:level=0:latency=1" else combine
+
+            val args = mutableListOf("-y", "-i", request.first.path, "-i", request.second.path)
+            args += listOf(
+                "-filter_complex", "${prepared.joinToString(";")};[a0][a1]$output[a]",
+                "-map", "[a]",
+                "-map_metadata", "-1",
+                "-map_chapters", "-1",
+                "-ar", "$sampleRate"
+            )
+            val bitrate = "${request.bitrateKbps}k"
+            val is24Bit = inputs.any { (it.probe.audioBitDepth ?: 0) > 16 }
+            args += when (request.format) {
+                AudioFormat.M4A -> listOf("-c:a", "aac", "-b:a", bitrate)
+                AudioFormat.MP3 -> listOf("-c:a", "libmp3lame", "-b:a", bitrate)
+                AudioFormat.OPUS -> {
+                    // libopus refuses more than 256 kbps per channel
+                    val kbps = if (isMono) request.bitrateKbps.coerceAtMost(256) else request.bitrateKbps
+                    listOf("-c:a", "libopus", "-b:a", "${kbps}k", "-vbr", "on")
+                }
+                AudioFormat.FLAC -> listOf("-c:a", "flac", "-sample_fmt", if (is24Bit) "s32" else "s16")
+                AudioFormat.WAV -> listOf("-c:a", if (is24Bit) "pcm_s24le" else "pcm_s16le")
+            }
+            args += outputPath
+            return args
+        }
+
+        /** The higher of both rates, at least 44.1 kHz because lower ones limit the bitrate. */
+        private fun combinedSampleRate(request: CombineAudioRequest): Int {
+            val highest = maxOf(
+                request.first.probe.audioSampleRate ?: 0,
+                request.second.probe.audioSampleRate ?: 0,
+                44_100
+            )
+            return when (request.format) {
+                AudioFormat.OPUS -> 48_000
+                AudioFormat.MP3 -> highest.coerceAtMost(48_000)
+                AudioFormat.M4A -> highest.coerceAtMost(96_000)
+                AudioFormat.FLAC, AudioFormat.WAV -> highest
+            }
+        }
+
+        private fun channelFilter(input: CombineAudioInput, isMono: Boolean): String = when {
+            isMono -> "aformat=channel_layouts=mono"
+            // aformat would make a mono file 3 dB quieter than the other one
+            input.probe.audioChannels == 1 -> "pan=stereo|c0=c0|c1=c0"
+            else -> "aformat=channel_layouts=stereo"
         }
 
         // Locale.US: FFmpeg needs a decimal point even where the phone's language uses a comma

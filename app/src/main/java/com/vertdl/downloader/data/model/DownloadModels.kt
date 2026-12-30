@@ -182,7 +182,9 @@ data class MediaProbeInfo(
     val bitrateBps: Long?,
     /** Size as displayed, so a portrait phone video reads 1080 × 1920. */
     val videoWidth: Int? = null,
-    val videoHeight: Int? = null
+    val videoHeight: Int? = null,
+    /** Only known for lossless audio. Lossy codecs have no bit depth. */
+    val audioBitDepth: Int? = null
 )
 
 enum class AddAudioMode(val label: String) {
@@ -201,3 +203,30 @@ data class AddAudioRequest(
     val offsetMs: Long = 0L,
     val videoDurationMs: Long = 0L
 )
+
+enum class CombineAudioMode(val label: String) {
+    JOIN("One after the other"),
+    MIX("At the same time")
+}
+
+data class CombineAudioInput(
+    val path: String,
+    val probe: MediaProbeInfo,
+    val volumePercent: Int = 100
+)
+
+data class CombineAudioRequest(
+    val first: CombineAudioInput,
+    val second: CombineAudioInput,
+    val outputDir: String,
+    val outputBaseName: String,
+    val mode: CombineAudioMode,
+    val format: AudioFormat,
+    val bitrateKbps: Int
+) {
+    val durationMs: Long
+        get() = when (mode) {
+            CombineAudioMode.JOIN -> first.probe.durationMs + second.probe.durationMs
+            CombineAudioMode.MIX -> maxOf(first.probe.durationMs, second.probe.durationMs)
+        }
+}

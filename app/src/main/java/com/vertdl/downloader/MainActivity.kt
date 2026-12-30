@@ -53,6 +53,7 @@ import com.vertdl.downloader.ui.MainViewModel
 import com.vertdl.downloader.ui.components.AddDownloadDialog
 import com.vertdl.downloader.ui.components.ConverterTool
 import com.vertdl.downloader.ui.screens.AddAudioScreen
+import com.vertdl.downloader.ui.screens.CombineAudioScreen
 import com.vertdl.downloader.ui.screens.BrowserSnifferScreen
 import com.vertdl.downloader.ui.screens.ConverterScreen
 import com.vertdl.downloader.ui.screens.DownloadsScreen
@@ -93,6 +94,8 @@ class MainActivity : ComponentActivity() {
             val standaloneConversion by viewModel.standaloneConversion.collectAsState()
             val addAudioState by viewModel.addAudioState.collectAsState()
             val addAudioExport by viewModel.addAudioExport.collectAsState()
+            val combineAudioState by viewModel.combineAudioState.collectAsState()
+            val combineAudioExport by viewModel.combineAudioExport.collectAsState()
             val clipboardDetection by viewModel.clipboardDetection.collectAsState()
             val proxyFeedback by viewModel.proxyFeedback.collectAsState()
             val ytDlpState by viewModel.ytDlpState.collectAsState()
@@ -248,6 +251,20 @@ class MainActivity : ComponentActivity() {
                                     onCancel = viewModel::cancelAddAudioExport,
                                     onFinish = viewModel::finishAddAudio,
                                     onDeleteConfirmationResult = viewModel::onAddAudioDeleteConfirmationResult
+                                )
+                                ConverterTool.COMBINE_AUDIO -> CombineAudioScreen(
+                                    state = combineAudioState,
+                                    export = combineAudioExport,
+                                    onToolChange = { converterTool = it },
+                                    onPick = viewModel::pickCombineAudio,
+                                    onSwap = viewModel::swapCombineAudio,
+                                    onModeChange = viewModel::updateCombineAudioMode,
+                                    onVolumeChange = viewModel::updateCombineAudioVolume,
+                                    onFormatChange = viewModel::updateCombineAudioFormat,
+                                    onBitrateChange = viewModel::updateCombineAudioBitrate,
+                                    onCombine = viewModel::startCombineAudioExport,
+                                    onCancel = viewModel::cancelCombineAudioExport,
+                                    onFinish = viewModel::finishCombineAudio
                                 )
                             }
                             AppTab.SETTINGS -> SettingsScreen(
