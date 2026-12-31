@@ -12,9 +12,11 @@ on:
 permissions:
   contents: write
 
+# One group per branch, tag or pull request, so a pull request build can't cancel a release.
+# Only pull request builds are cancelled by newer ones: a build that publishes always finishes.
 concurrency:
-  group: build-apk
-  cancel-in-progress: true
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
